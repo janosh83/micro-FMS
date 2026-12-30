@@ -126,7 +126,7 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 CPUs, 6 GB).
 
 - `docker/sitl`: ArduPlane SITL (tag `ArduPlane-stable`) with the built-in plane model, plus MAVProxy.
-  Starts at the Budkovice model airfield (49.0804986, 16.3547408, 265 m, heading 300); override with
+  Starts at the Budkovice model airfield (49.0804986, 16.3547408, 265 m, heading 120); override with
   `HOME_LOCATION=lat,lon,alt,heading docker compose up`. The ground station cannot move the simulated plane.
   SERIAL0 = TCP 5760 for the FMS, SERIAL1 = TCP 5762 for a ground station. SITL waits for a client
   on 5760 before it starts.
@@ -153,4 +153,5 @@ cargo run -- serial:/dev/serial0:921600        # on the real Pi; match the board
 `cargo run` without an argument listens on `udpin:0.0.0.0:14550`.
 
 `docker compose up` does not recompile: after a code change run `docker compose run --rm build` first,
-or the simulated Pi runs the old binary.
+or the simulated Pi runs the old binary. Likewise `docker/sitl/run-sitl.sh` is copied into the image:
+after editing it run `docker compose build sitl`.
