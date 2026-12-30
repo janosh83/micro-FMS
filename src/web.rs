@@ -1,9 +1,11 @@
-//! Web CDU: a read-only page showing the route, the aircraft and the active modes.
+//! Web CDU: a read-only page showing the route, the aircraft, the active modes and an event log.
 //!
 //! This is the only async code. It runs a `tokio` runtime in a thread of its own; the rest of
 //! the FMS stays synchronous. The control loop publishes a `Snapshot` twice a second through a
 //! `tokio::sync::watch` channel, which ordinary code can write to and which keeps only the
-//! latest value; the handlers read that copy. Nothing the browser sends can reach the aircraft.
+//! latest value; the handlers read that copy. The page gets each snapshot pushed to it as a
+//! server-sent event (`/api/events`): one HTTP response that stays open, a `data:` line per
+//! update. Nothing the browser sends can reach the aircraft.
 //!
 //! If the server cannot start (say, the port is taken) it says so, and the FMS flies on.
 
@@ -12,11 +14,15 @@ use crate::lnav::{self, Arc, Guidance, Orbit, Point, Velocity};
 use crate::vnav;
 use axum::Router;
 use axum::extract::State;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, Json};
 use axum::routing::get;
 use serde::Serialize;
+use std::convert::Infallible;
 use std::thread;
 use tokio::sync::watch;
+use tokio_stream::wrappers::WatchStream;
+use tokio_stream::{Stream, StreamExt};
 
 /// Everything the page shows, as the control loop last saw it. These are view types of their
 /// own, so the JSON format does not change whenever the navigation types do. `Serialize` is the
@@ -35,6 +41,18 @@ pub struct Snapshot {
     pub plan: Vec<Fix>,
     pub route: Option<RouteView>,
     pub hold: Option<Circle>,
+    /// The latest notable events, oldest first.
+    pub log: Vec<LogEntry>,
+}
+
+/// One line of the event log.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEntry {
+    /// Counts up from 0 while the FMS runs.
+    pub seq: u64,
+    /// Wall-clock time in milliseconds since 1970, for the browser to show in local time.
+    pub unix_ms: u64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -228,6 +246,7 @@ fn serve(address: &str, snapshots: watch::Receiver<Snapshot>) -> std::io::Result
         let app = Router::new()
             .route("/", get(page))
             .route("/api/state", get(state))
+            .route("/api/events", get(events))
             .with_state(snapshots);
         axum::serve(listener, app).await
     })
@@ -242,6 +261,28 @@ async fn page() -> Html<&'static str> {
 /// `State(snapshots)` is a pattern: axum hands over the receiver given to `with_state`.
 async fn state(State(snapshots): State<watch::Receiver<Snapshot>>) -> Json<Snapshot> {
     Json(snapshots.borrow().clone())
+}
+
+/// Server-sent events: the current snapshot at once, then each new one. Each browser gets its own
+/// copy of the receiver; one that falls behind skips to the latest snapshot rather than queue up.
+/// `KeepAlive` sends a comment now and then, so idle proxies do not close the connection.
+async fn events(
+    State(snapshots): State<watch::Receiver<Snapshot>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(snapshot_events(snapshots)).keep_alive(KeepAlive::default())
+}
+
+/// A `Stream` is the async cousin of an iterator, like an async generator in Python: each item
+/// arrives when it is ready. `impl Stream` hides the exact type, which is long and unnamed.
+fn snapshot_events(
+    snapshots: watch::Receiver<Snapshot>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    WatchStream::new(snapshots).map(|snapshot| {
+        // Serializing our own types cannot really fail; if it ever does, the page is told so.
+        Ok(Event::default()
+            .json_data(&snapshot)
+            .unwrap_or_else(|e| Event::default().event("error").data(e.to_string())))
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +323,23 @@ mod tests {
         // The start of the direct leg, then both waypoints.
         assert_eq!(route.points.len(), 3);
         assert_eq!(route.active_leg, 0);
+    }
+
+    #[test]
+    fn events_send_the_current_snapshot_then_each_new_one() {
+        let (tx, rx) = watch::channel(Snapshot::default());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // `Box::pin` gives the stream a fixed place in memory, which `next()` needs.
+            let mut stream = Box::pin(snapshot_events(rx));
+            assert!(stream.next().await.is_some(), "current snapshot first");
+            tx.send_replace(Snapshot::default());
+            let next = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next());
+            assert!(next.await.unwrap().is_some(), "then the new one");
+        });
     }
 
     #[test]

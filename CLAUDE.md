@@ -89,16 +89,22 @@ writing our own FMS is the point of the project.
   "Position back" when it returns. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track
   over ground and wind. Arcs are planned at 20° bank while ArduPlane may use 30°. Every tick (also with a
   stale position) it publishes a `web::Snapshot` with `watch::Sender::send_replace`, which never blocks.
+  `note()` prints notable events and keeps the last 50 (`VecDeque`) with a sequence number and wall-clock
+  time for the CDU's log: GUIDED on/off, route started/resumed, mission contents, plan changed, phase
+  changes, refused commands, GPS fix, position lost/back, download failures.
 - `src/web.rs`: the web CDU, read-only, and the only async code: a current-thread `tokio` runtime in its own
   thread (`web::start`, `block_on`), `axum` with `GET /` (the page, compiled in with `include_str!`) and
-  `GET /api/state` (the latest `Snapshot` as JSON). View types of its own (`Snapshot`, `RouteView`,
+  `GET /api/state` (the latest `Snapshot` as JSON, for `curl`) and `GET /api/events` (server-sent events:
+  the current snapshot, then each new one, via `tokio_stream::wrappers::WatchStream`; a slow client skips to
+  the latest; keep-alive comments). View types of its own (`Snapshot`, `RouteView`,
   `ArcView`, ...) with `Serialize` and `From` conversions, so the JSON does not follow internal changes. If it
-  cannot start (port taken) it prints why and the FMS carries on. Started before connecting. 3 tests.
-- `src/cdu.html`: the page. Self-contained (no internet: works on a phone at the field), polls
-  `/api/state` at 2 Hz, draws on a canvas in metres around the first point: route (active leg and turn in
+  cannot start (port taken) it prints why and the FMS carries on. Started before connecting. 4 tests.
+- `src/cdu.html`: the page. Self-contained (no internet: works on a phone at the field), listens to
+  `/api/events` with `EventSource` (reconnects by itself; "FMS not responding" after 3 s of silence), draws on a canvas in metres around the first point: route (active leg and turn in
   magenta), plan waypoints with altitudes, hold, aircraft and its trail (kept in the browser, 5 min), commanded
-  course; panel with control (GUIDED / pilot), phase, LNAV, VNAV, aircraft, wind, position age. Canvas angle =
-  bearing - 90°.
+  course; panel with control (GUIDED / pilot), phase, LNAV, VNAV, aircraft, wind, position age, and the event
+  log, newest first, in local time (refusals and losses red, GUIDED green, pilot amber). Canvas angle =
+  bearing - 90°. About 6 KB per snapshot with a full log, 2 a second per browser.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
   hence the download on entering GUIDED.
 - Hold tested in SITL, wind 7 m/s: orbit held within 21 m, groundspeed 15-30 m/s around it.
@@ -113,6 +119,8 @@ writing our own FMS is the point of the project.
 - VNAV tested in SITL (square at 80/120/60/60/100 m, wind 4 m/s): climbs and level-offs on time; the 120→60
   descent starts at its top of descent and trails the path by ~10 m (ArduPlane's sink limit), 70 m at the turn
   start, 60 m soon after. No command refused. Lateral within 12-24 m apart from the direct-to leg.
+- Web CDU tested in SITL: events every 0.5 s; during a 4 s SITL pause they kept coming with the position age
+  growing; the log held the flight's events (entry turns, plan change, position lost/back).
 - Threads tested in SITL: ticks 0.495-0.505 s apart. Plan changed in flight (new upload, LOITER, GUIDED):
   resumed the old route at once, switched to the new plan 160 ms later when the download arrived. SITL
   container paused 4 s (`docker pause`): "No position for 2.1 s: not commanding", "Position back" on resume.
@@ -145,9 +153,8 @@ writing our own FMS is the point of the project.
    The route is *not* loaded from a file: the plan stays in ArduPilot's mission (see below).
 6. Separate receiving from control. (threads, `mpsc`) Done: receive, mission and control threads; 2 Hz tick
    on its own clock; no commands on a stale position; steering continues during mission downloads.
-7. **In progress:** web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
-   Done (7a): read-only page with canvas map, modes panel, JSON state at 2 Hz. Next (7b): server-sent events
-   instead of polling, an event log (phase changes, refused commands); maybe map tiles when online.
+7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`) Done: read-only page with canvas
+   map, modes panel and event log, pushed by server-sent events. Possible later: map tiles when online.
 
 Where the plan lives: in ArduPilot's mission, uploaded by QGroundControl (USB at the field, or telemetry
 radio, also in flight), stored on the board, downloaded by the FMS on every switch into GUIDED. No network

@@ -14,13 +14,16 @@ use crate::mission::Plan;
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 /// An older position is not used: the FMS stops commanding, and ArduPlane keeps flying the
 /// last course and altitude it was sent.
 const POSITION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Events kept for the web CDU's log.
+const LOG_LENGTH: usize = 50;
 
 /// What the other threads tell the control loop. `Send` is automatic: everything in it can be
 /// moved to another thread.
@@ -56,6 +59,11 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     phase_name: &'static str,
     /// Set while the position is too old, so the loss and the return are reported once each.
     position_lost: bool,
+    /// The latest notable events, oldest first. A `VecDeque` is a ring buffer, like Python's
+    /// `collections.deque`: cheap to push at one end and pop at the other.
+    log: VecDeque<web::LogEntry>,
+    /// Number of the next event, so the page can tell new ones from ones it has shown.
+    next_seq: u64,
 }
 
 impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
@@ -82,23 +90,46 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             wind: Velocity::CALM,
             nav: None,
             position_lost: false,
+            log: VecDeque::with_capacity(LOG_LENGTH),
+            next_seq: 0,
         }
+    }
+
+    /// A notable event: printed, and kept for the web CDU's log. `impl Into<String>` takes a
+    /// `&str` or a `String` alike, like a Python function that accepts either.
+    fn note(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        println!("{text}");
+        // Wall-clock time, for the page to show in local time. `Instant` has no date: it only
+        // measures intervals.
+        let unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if self.log.len() == LOG_LENGTH {
+            self.log.pop_front();
+        }
+        self.log.push_back(web::LogEntry {
+            seq: self.next_seq,
+            unix_ms,
+            text,
+        });
+        self.next_seq += 1;
     }
 
     pub fn handle(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Message(header, message) => self.on_message(header, message),
             Event::Mission(Ok(plan)) => self.on_plan(plan),
-            Event::Mission(Err(e)) => println!("Mission download failed: {e}"),
+            Event::Mission(Err(e)) => self.note(format!("Mission download failed: {e}")),
             Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
         }
         Ok(())
     }
 
     /// Asks the mission thread to fetch the mission; the answer comes back as an `Event`.
-    pub fn request_download(&self) {
+    pub fn request_download(&mut self) {
         if self.downloads.send(()).is_err() {
-            println!("Mission thread has stopped: no download");
+            self.note("Mission thread has stopped: no download");
         }
     }
 
@@ -112,10 +143,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 }
                 self.guided = now_guided;
                 if !self.guided {
-                    println!("Not GUIDED: FMS only watches");
+                    self.note("Not GUIDED: FMS only watches");
                     return;
                 }
-                println!("GUIDED: FMS is steering");
+                self.note("GUIDED: FMS is steering");
                 // Steer at once with the plan we have: the mode change cleared ArduPlane's
                 // targets. The pilot may have uploaded a new plan meanwhile, so fetch it too;
                 // if it differs, `on_plan` switches to it.
@@ -129,7 +160,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 ) =>
             {
                 if ack.result != MavResult::MAV_RESULT_ACCEPTED {
-                    println!("{:?} refused: {:?}", ack.command, ack.result);
+                    self.note(format!("{:?} refused: {:?}", ack.command, ack.result));
                 }
             }
             MavMessage::WIND(w) => {
@@ -139,7 +170,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 let now_fix = gps.fix_type.to_raw() >= GpsFixType::GPS_FIX_TYPE_3D_FIX.to_raw();
                 if now_fix != self.gps_fix {
                     self.gps_fix = now_fix;
-                    println!("GPS: {:?}", gps.fix_type);
+                    self.note(format!("GPS: {:?}", gps.fix_type));
                 }
             }
             // Before a 3D fix the position is meaningless (near 0,0).
@@ -164,12 +195,14 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     }
 
     fn on_plan(&mut self, plan: Plan) {
-        print_plan(&plan);
+        for line in describe_plan(&plan) {
+            self.note(line);
+        }
         if self.guided && plan.waypoints.is_empty() {
-            println!("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
+            self.note("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
         }
         if self.fms.set_plan(plan.waypoints) {
-            println!("Plan changed");
+            self.note("Plan changed");
             if self.guided {
                 self.engage();
             }
@@ -177,23 +210,25 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     }
 
     fn engage(&mut self) {
-        match self.fms.engage(self.fresh_nav()) {
+        // `match` is an expression: each arm gives the message, noted once below.
+        let message = match self.fms.engage(self.fresh_nav()) {
             Engage::Started {
                 legs,
                 entry_turn_deg,
             } => match entry_turn_deg {
-                Some(turn) => println!(
+                Some(turn) => format!(
                     "Route started: {} turn {:.0}° onto direct to waypoint 1, {legs} legs",
                     if turn > 0.0 { "right" } else { "left" },
                     turn.abs()
                 ),
-                None => println!("Route started: direct to waypoint 1, {legs} legs"),
+                None => format!("Route started: direct to waypoint 1, {legs} legs"),
             },
-            Engage::Resumed { leg, legs } => println!("Resuming leg {leg}/{legs}"),
+            Engage::Resumed { leg, legs } => format!("Resuming leg {leg}/{legs}"),
             // The download requested with every engage brings the final word.
-            Engage::NoWaypoints => println!("No waypoints yet: checking the mission"),
-            Engage::NoPosition => println!("No position: route not started"),
-        }
+            Engage::NoWaypoints => "No waypoints yet: checking the mission".to_string(),
+            Engage::NoPosition => "No position: route not started".to_string(),
+        };
+        self.note(message);
     }
 
     /// The last position, if it is recent enough to steer by.
@@ -211,7 +246,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Some(nav) => {
                 if self.position_lost {
                     self.position_lost = false;
-                    println!("Position back");
+                    self.note("Position back");
                 }
                 self.steer(nav)?
             }
@@ -220,10 +255,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     && !self.position_lost
                 {
                     self.position_lost = true;
-                    println!(
+                    self.note(format!(
                         "No position for {:.1} s: not commanding, ArduPlane keeps the last targets",
                         at.elapsed().as_secs_f64()
-                    );
+                    ));
                 }
                 None
             }
@@ -248,10 +283,13 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         let output = self.fms.update(nav, self.guided);
         if self.fms.phase().name() != self.phase_name {
             self.phase_name = self.fms.phase().name();
-            match self.fms.phase() {
-                Phase::Hold { .. } => println!("Route complete: holding at the last waypoint"),
-                other => println!("Phase: {}", other.name()),
-            }
+            // The message is built first: `self.fms.phase()` borrows `self`, and that borrow
+            // must end before `note` may change `self`.
+            let message = match self.fms.phase() {
+                Phase::Hold { .. } => "Route complete: holding at the last waypoint".to_string(),
+                other => format!("Phase: {}", other.name()),
+            };
+            self.note(message);
         }
         let label = phase_label(self.fms.phase());
         let Some(out) = output else {
@@ -294,27 +332,33 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         snapshot.wind = Some(web::Wind::from_velocity(self.wind));
         snapshot.lateral = output.map(|o| o.lateral.into());
         snapshot.vertical = output.map(|o| o.vertical.into());
+        // `iter().cloned()` copies each entry; the log itself stays here.
+        snapshot.log = self.log.iter().cloned().collect();
         self.web.send_replace(snapshot);
     }
 }
 
-fn print_plan(plan: &Plan) {
+/// What a downloaded mission contains, one line per fact.
+fn describe_plan(plan: &Plan) -> Vec<String> {
     let altitudes: Vec<String> = plan
         .waypoints
         .iter()
         .map(|wp| wp.alt_m.map_or("-".to_string(), |a| format!("{a:.0}")))
         .collect();
-    println!(
+    let mut lines = vec![format!(
         "Mission: {} route waypoints, altitudes above home: {} m",
         plan.waypoints.len(),
         altitudes.join(", ")
-    );
+    )];
     for (seq, command) in &plan.skipped {
-        println!("  item {seq} skipped: {command:?}");
+        lines.push(format!("  item {seq} skipped: {command:?}"));
     }
     for seq in &plan.no_altitude {
-        println!("  item {seq}: altitude above terrain is not supported, ignored");
+        lines.push(format!(
+            "  item {seq}: altitude above terrain is not supported, ignored"
+        ));
     }
+    lines
 }
 
 /// The phase and where in it, for the status line.
