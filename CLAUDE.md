@@ -1,0 +1,117 @@
+# FMS for an ArduPilot RC plane
+
+A hobby flight management system in Rust. It runs on a Raspberry Pi Zero in an RC plane and
+sends targets to an ArduPilot board over MAVLink. ArduPilot could fly missions by itself;
+writing our own FMS is the point of the project.
+
+## Working with me
+
+- I know Python and am using this project to learn Rust. Explain Rust concepts as they come up,
+  comparing with Python where that helps.
+- Work in small steps, each one runnable or testable.
+- Use English for code, comments and conversation.
+
+## Architecture
+
+- **ArduPilot flies**: stabilization, altitude and speed control, failsafes, geofence.
+- **The FMS decides where to go**: route, LNAV, VNAV, flight phases. Its loop runs at about 5-10 Hz.
+- **The RC transmitter has the last word**: its mode switch goes straight to ArduPilot.
+- Proposed control level: course, altitude and speed targets in GUIDED mode
+  (`GUIDED_CHANGE_HEADING`, `GUIDED_CHANGE_ALTITUDE`, `GUIDED_CHANGE_SPEED`), sent as `COMMAND_INT`.
+  Not plain waypoints (ArduPilot would do the navigation) and not attitude targets (sensitive to latency).
+- Keep navigation math free of MAVLink and I/O so it can be unit tested.
+
+## Current state
+
+- `src/lnav.rs`: guidance along one leg (cross-track error, remaining distance, desired course), 3 tests.
+- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` at 10 Hz and prints
+  what LNAV wants. It does **not** command the aircraft yet. The leg is hardcoded near the SITL airfield.
+- `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
+- Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
+  **Not yet run** on a real board or a real Pi.
+- Known gap: before GPS lock, `GLOBAL_POSITION_INT` reports lat/lon 0,0 and LNAV prints nonsense. Ignore
+  positions until there is a fix (`GPS_RAW_INT.fix_type >= 3`, or lat/lon not both 0).
+
+## Roadmap
+
+1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
+2. **Next:** send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions)
+3. Multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
+4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
+5. Load the route from a file. (`serde`, custom errors)
+6. Separate receiving from control. (threads, `mpsc`)
+7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
+
+Avoid `async` before step 7. After SITL works: run the FMS on the Pi with the plane still simulated,
+then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and within sight.
+
+## Formulas
+
+- Course: `track - atan(cross_track / lookahead)`, cross-track positive when right of track.
+- Turn radius: `R = v^2 / (g * tan(bank))`; about 33 m at 15 m/s and 35 deg.
+- Turn anticipation distance: `R * tan(course_change / 2)`.
+- Top of descent: `groundspeed * height_to_lose / descent_rate`; 100 m to 40 m at 3 m/s and 15 m/s is 300 m.
+- Compare against course over ground, not heading, so wind is handled.
+
+## Safety rules for the code
+
+- Send flight commands only while ArduPilot reports GUIDED (`HEARTBEAT.custom_mode == 15` on ArduPlane).
+- Never switch the aircraft into GUIDED automatically. The pilot does that.
+- Assume that if the FMS crashes, the plane keeps flying the last commanded heading. ArduPilot documents
+  a timeout only for attitude targets.
+- FMS heartbeats may hide a lost ground station from ArduPilot's GCS failsafe. Settle the IDs and
+  test this on the ground before flying.
+- Geofence and return-to-launch are configured in ArduPilot, independent of this code.
+
+## MAVLink notes
+
+- Crate `mavlink` 0.21. Its API changes between versions, so many online examples will not compile.
+  Default features are off; only `std`, `dialect-ardupilotmega` (includes common) and the TCP, UDP and
+  serial transports are on. Add `serde` back when the web CDU needs it.
+- The connection ignored MAVLink 1 in testing. Real board: set `SERIALx_PROTOCOL = 2` on the Pi's port.
+- `MavHeader.system_id` is `u32`, but `target_system` in messages is `u8`.
+- We send with the aircraft's system ID and component ID 191.
+- `MAV_CMD_GUIDED_CHANGE_HEADING` (43002): param1 = type (course over ground or heading),
+  param2 = target in degrees, param3 = maximum centripetal acceleration. The generated docs say
+  deg/s for param3, which contradicts its description; check the ArduPlane source.
+- `MAV_CMD_GUIDED_CHANGE_ALTITUDE` (43001): param3 = rate in m/s, 0 = maximum; param7 (`z`) = altitude in m.
+  Check which altitude frames ArduPlane accepts.
+- `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
+- These commands may be missing from firmware for boards with little flash. Check `COMMAND_ACK`.
+- Reference: https://ardupilot.org/dev/docs/plane-commands-in-guided-mode.html
+
+## Hardware
+
+- Suggested, not confirmed as bought: Pi Zero 2 W, Raspberry Pi OS Lite 64-bit
+  (`aarch64-unknown-linux-gnu`). Use the Debian 13 trixie based release so its glibc matches the build container. An original Zero needs a different target (ARMv6).
+- UART to a free TELEM port (TX, RX, ground). Power the Pi from its own 5 V regulator, not the board.
+- No real-time Linux needed; the fast loops run in ArduPilot.
+
+## Development environment
+
+Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 CPUs, 6 GB).
+
+- `docker/sitl`: ArduPlane SITL (tag `ArduPlane-stable`) with the built-in plane model, plus MAVProxy.
+  SERIAL0 = TCP 5760 for the FMS, SERIAL1 = TCP 5762 for a ground station. SITL waits for a client
+  on 5760 before it starts.
+- `docker/pi`: stand-in for the Pi. Debian 13 trixie arm64 (what Pi OS Lite 64-bit is based on), user `pi`.
+  Same architecture and glibc as the real Pi; no Pi kernel, UART or GPIO.
+- The `pi` service runs with 512 MB and 1 CPU. Compiling `mavlink` needs more than 512 MB, so the
+  `build` service compiles without limits. Don't plan on compiling on the real Pi either.
+- Linux build output lives in a Docker volume (`CARGO_TARGET_DIR=/home/pi/target`), apart from the Mac's `target/`.
+
+## Commands
+
+```sh
+cargo test                                     # on the Mac
+cargo clippy
+docker compose run --rm build                  # compile the FMS for the Pi (arm64 Linux)
+docker compose up                              # SITL + FMS on the simulated Pi
+docker compose up sitl                         # SITL only; then run the FMS on the Mac:
+cargo run -- tcpout:127.0.0.1:5760
+docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # ground station to arm, takeoff, set modes
+docker compose run --rm pi bash                # shell on the simulated Pi
+cargo run -- serial:/dev/serial0:921600        # on the real Pi; match the board's baud rate
+```
+
+`cargo run` without an argument listens on `udpin:0.0.0.0:14550`.

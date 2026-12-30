@@ -1,0 +1,43 @@
+# Simulated aircraft (sitl) plus a simulated Raspberry Pi (pi) running the FMS.
+#
+#   docker compose run --rm build      # compile the FMS for the Pi (arm64 Linux)
+#   docker compose up                  # start SITL and run the FMS on the "Pi"
+#   docker compose run --rm pi bash    # shell on the "Pi"
+#
+# Compiling needs more than the Pi's 512 MB, so building and running are separate services,
+# just like building on the Mac and copying the binary to the real Pi.
+
+x-pi-image: &pi-image
+  build: docker/pi
+  image: micro-fms-pi
+  platform: linux/arm64
+  volumes:
+    - .:/home/pi/micro-FMS
+    - pi-target:/home/pi/target
+    - pi-cargo-registry:/home/pi/.cargo/registry
+
+services:
+  sitl:
+    build: docker/sitl
+    image: micro-fms-sitl
+    ports:
+      - "5760:5760" # SERIAL0: FMS (connect from the Mac when the pi service is not running)
+      - "5762:5762" # SERIAL1: ground station, e.g. QGroundControl or MAVProxy on the Mac
+
+  pi:
+    <<: *pi-image
+    # Pi Zero 2 W: 512 MB RAM, four slow Cortex-A53 cores. One Mac core is still faster.
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      - sitl
+    command: /home/pi/target/release/fms tcpout:sitl:5760
+
+  build:
+    <<: *pi-image
+    profiles: [tools]
+    command: cargo build --release
+
+volumes:
+  pi-target:
+  pi-cargo-registry:
