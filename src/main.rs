@@ -1,9 +1,20 @@
-//! FMS, step 4: flies the waypoints of ArduPilot's stored mission as a route, with arcs at the
-//! corners and the waypoint altitudes (VNAV), then holds at the last waypoint. Sends course and
-//! altitude targets, only while the pilot has selected GUIDED. This file does the MAVLink side;
-//! the decisions are in `fms.rs`.
+//! FMS: flies the waypoints of ArduPilot's stored mission as a route, with arcs at the corners
+//! and the waypoint altitudes (VNAV), then holds at the last waypoint. Sends course and altitude
+//! targets, only while the pilot has selected GUIDED. This file starts things up and runs the
+//! threads; the decisions are in `fms.rs`, the control loop's state in `control.rs`.
+//!
+//! Three threads:
+//! ```text
+//!   receive ── mission replies ──> mission downloads ──┐
+//!      │                               ^               │ Event::Mission
+//!      │ Event::Message                │ request       v
+//!      └────────────────────────> control loop (main thread, 2 Hz tick) ──> commands
+//! ```
+//! They share only the connection (it locks reading and writing separately) and talk through
+//! channels: each value sent is moved to the receiving thread, so no data is shared.
 
 mod config;
+mod control;
 mod fms;
 mod guided;
 mod link;
@@ -12,19 +23,20 @@ mod mission;
 mod route;
 mod vnav;
 
-use fms::{Engage, Fms, Nav, Phase};
+use control::{Control, Event};
 use link::{Result, recv};
-use lnav::{Point, Velocity};
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType, MavCmd, MavMessage,
-    MavResult, WIND_DATA,
+    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, MavCmd, MavMessage, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
-use route::Waypoint;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
+/// The control loop's tick. Twice a second is plenty: each course command also resets
+/// ArduPlane's heading integrator.
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_ADDRESS: &str = "udpin:0.0.0.0:14550";
 const DEFAULT_SETTINGS: &str = "fms.toml";
@@ -77,55 +89,6 @@ fn request_interval(
     });
     connection.send(me, &request)?;
     Ok(())
-}
-
-/// Downloads the mission and reports what it contains. `None` if the download failed: a failed
-/// download must not stop the FMS, so the error is printed instead of returned.
-fn load_plan(
-    connection: &impl MavConnection<MavMessage>,
-    me: &MavHeader,
-    target_system: u8,
-) -> Option<Vec<Waypoint>> {
-    match mission::download(connection, me, target_system) {
-        Ok(items) => {
-            let plan = mission::plan(&items);
-            let altitudes: Vec<String> = plan
-                .waypoints
-                .iter()
-                .map(|wp| wp.alt_m.map_or("-".to_string(), |a| format!("{a:.0}")))
-                .collect();
-            println!(
-                "Mission: {} route waypoints, altitudes above home: {} m",
-                plan.waypoints.len(),
-                altitudes.join(", ")
-            );
-            for (seq, command) in &plan.skipped {
-                println!("  item {seq} skipped: {command:?}");
-            }
-            for seq in &plan.no_altitude {
-                println!("  item {seq}: altitude above terrain is not supported, ignored");
-            }
-            Some(plan.waypoints)
-        }
-        Err(e) => {
-            println!("Mission download failed: {e}");
-            None
-        }
-    }
-}
-
-/// The phase and where in it, for the status line.
-fn phase_label(phase: &Phase) -> String {
-    match phase {
-        Phase::Enroute { route: r, .. } => format!(
-            "{} {} {}/{}",
-            phase.name(),
-            if r.is_turning() { "turn" } else { "leg " },
-            r.leg_number(),
-            r.leg_count()
-        ),
-        _ => format!("{:<16}", phase.name()),
-    }
 }
 
 /// Usage: `fms [ADDRESS] [SETTINGS_FILE]`.
@@ -185,144 +148,112 @@ fn run() -> Result<()> {
     // ArduPilot's own wind estimate; it only becomes meaningful once flying.
     request_interval(&connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
 
-    let mut fms = Fms::new(settings.tuning);
-    if let Some(plan) = load_plan(&connection, &me, target_system) {
-        fms.set_plan(plan);
-    }
-    let mut phase_name = fms.phase().name();
-    let mut guided = false;
-    let mut gps_fix = false;
-    let mut nav: Option<Nav> = None;
-    let mut wind = Velocity::CALM;
-    let mut last_sent: Option<Instant> = None;
+    // A channel is a queue between threads, like Python's `queue.Queue`: `Sender` puts, `Receiver`
+    // gets. `mpsc` = multiple producer, single consumer: senders can be cloned, receivers not.
+    let (events_tx, events) = mpsc::channel();
+    let (replies_tx, replies) = mpsc::channel();
+    let (downloads, download_requests) = mpsc::channel();
+    let mission_events = events_tx.clone();
+    let connection = &connection;
 
+    // Scoped threads may borrow from this function (here the connection) because the scope waits
+    // for them all before it returns. `move` hands each thread its own senders and receivers.
+    thread::scope(|scope| {
+        scope.spawn(move || receive(connection, aircraft_id, events_tx, replies_tx));
+        scope.spawn(move || {
+            serve_downloads(
+                connection,
+                me,
+                target_system,
+                download_requests,
+                replies,
+                mission_events,
+            )
+        });
+        let mut control = Control::new(connection, me, target_system, settings, downloads);
+        control.request_download();
+        run_control(&mut control, events)
+        // Returning drops `control` and `events`, so the other threads find their channels
+        // closed and end, and the scope can finish.
+    })
+}
+
+/// The receiving thread: reads every message and passes it on. Mission replies go to the mission
+/// thread, the rest to the control loop. Ends when the control loop is gone or the link fails.
+fn receive(
+    connection: &impl MavConnection<MavMessage>,
+    aircraft_id: u32,
+    events: Sender<Event>,
+    replies: Sender<MavMessage>,
+) {
     loop {
-        let (header, message) = recv(&connection)?;
+        let (header, message) = match recv(connection) {
+            Ok(received) => received,
+            Err(e) => {
+                // `let _ =`: if the control loop is gone too, there is no one left to tell.
+                let _ = events.send(Event::LinkLost(e.to_string()));
+                return;
+            }
+        };
         if header.system_id != aircraft_id {
             continue;
         }
-        match message {
-            // The mode comes from ArduPilot's own heartbeat (component 1), about once a second.
-            MavMessage::HEARTBEAT(hb) if header.component_id == 1 => {
-                let now_guided = hb.custom_mode == guided::PLANE_MODE_GUIDED;
-                if now_guided == guided {
-                    continue;
-                }
-                guided = now_guided;
-                if !guided {
-                    println!("Not GUIDED: FMS only watches");
-                    continue;
-                }
-                println!("GUIDED: FMS is steering");
+        if header.component_id == 1 && mission::is_reply(&message) {
+            // Nobody waiting for replies is fine: they are only wanted during a download.
+            let _ = replies.send(message);
+            continue;
+        }
+        // Fails only when the control loop has ended.
+        if events.send(Event::Message(header, message)).is_err() {
+            return;
+        }
+    }
+}
 
-                // Fetch the mission again: the pilot may have uploaded a new plan meanwhile.
-                if let Some(plan) = load_plan(&connection, &me, target_system) {
-                    fms.set_plan(plan);
-                }
-                match fms.engage(nav) {
-                    Engage::Started { legs } => {
-                        println!("Route started: direct to waypoint 1, {legs} legs")
-                    }
-                    Engage::Resumed { leg, legs } => println!("Resuming leg {leg}/{legs}"),
-                    Engage::NoWaypoints => println!(
-                        "No waypoints: upload a plan from QGroundControl, then select GUIDED again"
-                    ),
-                    Engage::NoPosition => println!("No position yet: route not started"),
-                }
-            }
-            MavMessage::COMMAND_ACK(ack)
-                if matches!(
-                    ack.command,
-                    MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING | MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE
-                ) =>
-            {
-                if ack.result != MavResult::MAV_RESULT_ACCEPTED {
-                    println!("{:?} refused: {:?}", ack.command, ack.result);
-                }
-            }
-            MavMessage::WIND(w) => {
-                wind = Velocity::wind_from(f64::from(w.direction), f64::from(w.speed));
-            }
-            MavMessage::GPS_RAW_INT(gps) => {
-                let now_fix = gps.fix_type.to_raw() >= GpsFixType::GPS_FIX_TYPE_3D_FIX.to_raw();
-                if now_fix != gps_fix {
-                    gps_fix = now_fix;
-                    println!("GPS: {:?}", gps.fix_type);
-                }
-            }
-            MavMessage::GLOBAL_POSITION_INT(p) => {
-                // Before a 3D fix the position is meaningless (near 0,0).
-                if !gps_fix {
-                    continue;
-                }
-                let here = Point {
-                    lat: f64::from(p.lat) / 1e7,
-                    lon: f64::from(p.lon) / 1e7,
-                };
-                // vx is north and vy east, both in cm/s.
-                let ground = Velocity {
-                    north_mps: f64::from(p.vx) / 100.0,
-                    east_mps: f64::from(p.vy) / 100.0,
-                };
-                let now = Nav {
-                    position: here,
-                    ground,
-                    wind,
-                    alt_m: f64::from(p.relative_alt) / 1000.0, // mm
-                };
-                nav = Some(now);
+/// The mission thread: one download per request, the result sent back as an event. Several
+/// requests waiting are answered by one download. Ends when the control loop is gone.
+fn serve_downloads(
+    connection: &impl MavConnection<MavMessage>,
+    me: MavHeader,
+    target_system: u8,
+    requests: Receiver<()>,
+    replies: Receiver<MavMessage>,
+    events: Sender<Event>,
+) {
+    // `recv` waits for a request; it fails once every `Sender` is dropped.
+    while requests.recv().is_ok() {
+        while requests.try_recv().is_ok() {}
+        let result = mission::download(connection, &replies, &me, target_system)
+            .map(|items| mission::plan(&items))
+            // The error becomes text: a `Box<dyn Error>` cannot be moved between threads.
+            .map_err(|e| e.to_string());
+        if events.send(Event::Mission(result)).is_err() {
+            return;
+        }
+    }
+}
 
-                // Twice a second is plenty: each command also resets ArduPlane's heading integrator.
-                if last_sent.is_some_and(|t| t.elapsed() < SEND_INTERVAL) {
-                    continue;
-                }
-                last_sent = Some(Instant::now());
-
-                let status = format!(
-                    "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
-                    f64::from(p.relative_alt) / 1000.0,
-                    ground.speed_mps(),
-                    ground.track_deg(),
-                    // The direction the wind comes from, as reported.
-                    lnav::wrap_360(wind.track_deg() + 180.0),
-                    wind.speed_mps(),
-                );
-
-                // The phases only move on while the FMS is in control.
-                let output = fms.update(now, guided);
-                if fms.phase().name() != phase_name {
-                    phase_name = fms.phase().name();
-                    match fms.phase() {
-                        Phase::Hold { .. } => {
-                            println!("Route complete: holding at the last waypoint")
-                        }
-                        other => println!("Phase: {}", other.name()),
-                    }
-                }
-                let label = phase_label(fms.phase());
-                let Some(out) = output else {
-                    println!("    {label} | {status}");
-                    continue;
-                };
-                let (g, v) = (out.lateral, out.vertical);
-                if guided {
-                    connection.send(
-                        &me,
-                        &guided::change_course(target_system, g.course_deg, settings.max_bank_deg),
-                    )?;
-                    connection.send(&me, &guided::change_altitude(target_system, v))?;
-                }
-                println!(
-                    "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m | {status}",
-                    if guided { "CMD" } else { "   " },
-                    g.cross_track_m,
-                    g.remaining_m,
-                    g.course_deg,
-                    format!("{:?}", v.mode).to_uppercase(),
-                    v.alt_m,
-                );
+/// The control loop: a tick every `SEND_INTERVAL`, events handled as they come in between.
+fn run_control<C: MavConnection<MavMessage>>(
+    control: &mut Control<C>,
+    events: Receiver<Event>,
+) -> Result<()> {
+    let mut next_tick = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= next_tick {
+            control.tick()?;
+            next_tick += SEND_INTERVAL;
+            // After a stall, carry on from now rather than catch up with a burst of ticks.
+            if next_tick < now {
+                next_tick = now + SEND_INTERVAL;
             }
-            _ => {}
+            continue;
+        }
+        match events.recv_timeout(next_tick - now) {
+            Ok(event) => control.handle(event)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("receiving stopped".into()),
         }
     }
 }

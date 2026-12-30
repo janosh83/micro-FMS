@@ -4,7 +4,6 @@ use mavlink::dialects::ardupilotmega::MavMessage;
 use mavlink::error::MessageReadError;
 use mavlink::{MavConnection, MavHeader};
 use std::io::ErrorKind;
-use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -17,20 +16,6 @@ pub fn recv(connection: &impl MavConnection<MavMessage>) -> Result<(MavHeader, M
             return Ok(received);
         }
     }
-}
-
-/// Like `recv`, but gives up at `deadline` and returns `None`. The deadline is checked between
-/// messages, so it can be overrun by one read timeout, or longer if no messages arrive at all.
-pub fn recv_until(
-    connection: &impl MavConnection<MavMessage>,
-    deadline: Instant,
-) -> Result<Option<(MavHeader, MavMessage)>> {
-    while Instant::now() < deadline {
-        if let Some(received) = try_recv(connection)? {
-            return Ok(Some(received));
-        }
-    }
-    Ok(None)
 }
 
 /// One read: `Some` message, `None` on a read timeout, or a real error.

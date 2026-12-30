@@ -1,0 +1,286 @@
+//! The control loop's state: what the FMS knows about the aircraft and what it commands.
+//!
+//! Only the main thread touches it. The receiving and mission threads talk to it with `Event`s
+//! through a channel, so nothing here is shared between threads and nothing needs a lock.
+//! Messages only update the state; `tick` decides and commands, on its own clock.
+
+use crate::config::Settings;
+use crate::fms::{Engage, Fms, Nav, Phase};
+use crate::guided;
+use crate::link::Result;
+use crate::lnav::{self, Point, Velocity};
+use crate::mission::Plan;
+use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
+use mavlink::{MavConnection, MavHeader};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+/// An older position is not used: the FMS stops commanding, and ArduPlane keeps flying the
+/// last course and altitude it was sent.
+const POSITION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the other threads tell the control loop. `Send` is automatic: everything in it can be
+/// moved to another thread.
+// Every `Event` is as large as a MAVLink message (~280 bytes). Clippy suggests boxing it, but at
+// ~15 messages a second the copy costs nothing, and a box would add an allocation per message.
+#[allow(clippy::large_enum_variant)]
+pub enum Event {
+    /// A message from the aircraft, any component, except mission download replies.
+    Message(MavHeader, MavMessage),
+    /// A mission download finished.
+    Mission(std::result::Result<Plan, String>),
+    /// Receiving failed for good; the FMS stops.
+    LinkLost(String),
+}
+
+/// `'a` is a lifetime: `Control` borrows the connection and must not outlive it. `C` is any
+/// connection type (TCP, UDP, serial); the compiler makes a version of `Control` for the one used.
+pub struct Control<'a, C: MavConnection<MavMessage>> {
+    connection: &'a C,
+    me: MavHeader,
+    target_system: u8,
+    max_bank_deg: f64,
+    /// Asks the mission thread for a download.
+    downloads: Sender<()>,
+    fms: Fms,
+    guided: bool,
+    gps_fix: bool,
+    wind: Velocity,
+    /// The last position, and when it arrived.
+    nav: Option<(Nav, Instant)>,
+    phase_name: &'static str,
+    /// Set while the position is too old, so the loss and the return are reported once each.
+    position_lost: bool,
+}
+
+impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
+    pub fn new(
+        connection: &'a C,
+        me: MavHeader,
+        target_system: u8,
+        settings: Settings,
+        downloads: Sender<()>,
+    ) -> Self {
+        let fms = Fms::new(settings.tuning);
+        Control {
+            connection,
+            me,
+            target_system,
+            max_bank_deg: settings.max_bank_deg,
+            downloads,
+            phase_name: fms.phase().name(),
+            fms,
+            guided: false,
+            gps_fix: false,
+            wind: Velocity::CALM,
+            nav: None,
+            position_lost: false,
+        }
+    }
+
+    pub fn handle(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Message(header, message) => self.on_message(header, message),
+            Event::Mission(Ok(plan)) => self.on_plan(plan),
+            Event::Mission(Err(e)) => println!("Mission download failed: {e}"),
+            Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
+        }
+        Ok(())
+    }
+
+    /// Asks the mission thread to fetch the mission; the answer comes back as an `Event`.
+    pub fn request_download(&self) {
+        if self.downloads.send(()).is_err() {
+            println!("Mission thread has stopped: no download");
+        }
+    }
+
+    fn on_message(&mut self, header: MavHeader, message: MavMessage) {
+        match message {
+            // The mode comes from ArduPilot's own heartbeat (component 1), about once a second.
+            MavMessage::HEARTBEAT(hb) if header.component_id == 1 => {
+                let now_guided = hb.custom_mode == guided::PLANE_MODE_GUIDED;
+                if now_guided == self.guided {
+                    return;
+                }
+                self.guided = now_guided;
+                if !self.guided {
+                    println!("Not GUIDED: FMS only watches");
+                    return;
+                }
+                println!("GUIDED: FMS is steering");
+                // Steer at once with the plan we have: the mode change cleared ArduPlane's
+                // targets. The pilot may have uploaded a new plan meanwhile, so fetch it too;
+                // if it differs, `on_plan` switches to it.
+                self.engage();
+                self.request_download();
+            }
+            MavMessage::COMMAND_ACK(ack)
+                if matches!(
+                    ack.command,
+                    MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING | MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE
+                ) =>
+            {
+                if ack.result != MavResult::MAV_RESULT_ACCEPTED {
+                    println!("{:?} refused: {:?}", ack.command, ack.result);
+                }
+            }
+            MavMessage::WIND(w) => {
+                self.wind = Velocity::wind_from(f64::from(w.direction), f64::from(w.speed));
+            }
+            MavMessage::GPS_RAW_INT(gps) => {
+                let now_fix = gps.fix_type.to_raw() >= GpsFixType::GPS_FIX_TYPE_3D_FIX.to_raw();
+                if now_fix != self.gps_fix {
+                    self.gps_fix = now_fix;
+                    println!("GPS: {:?}", gps.fix_type);
+                }
+            }
+            // Before a 3D fix the position is meaningless (near 0,0).
+            MavMessage::GLOBAL_POSITION_INT(p) if self.gps_fix => {
+                let nav = Nav {
+                    position: Point {
+                        lat: f64::from(p.lat) / 1e7,
+                        lon: f64::from(p.lon) / 1e7,
+                    },
+                    // vx is north and vy east, both in cm/s.
+                    ground: Velocity {
+                        north_mps: f64::from(p.vx) / 100.0,
+                        east_mps: f64::from(p.vy) / 100.0,
+                    },
+                    wind: self.wind,
+                    alt_m: f64::from(p.relative_alt) / 1000.0, // mm
+                };
+                self.nav = Some((nav, Instant::now()));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_plan(&mut self, plan: Plan) {
+        print_plan(&plan);
+        if self.guided && plan.waypoints.is_empty() {
+            println!("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
+        }
+        if self.fms.set_plan(plan.waypoints) {
+            println!("Plan changed");
+            if self.guided {
+                self.engage();
+            }
+        }
+    }
+
+    fn engage(&mut self) {
+        match self.fms.engage(self.fresh_nav()) {
+            Engage::Started { legs } => {
+                println!("Route started: direct to waypoint 1, {legs} legs")
+            }
+            Engage::Resumed { leg, legs } => println!("Resuming leg {leg}/{legs}"),
+            // The download requested with every engage brings the final word.
+            Engage::NoWaypoints => println!("No waypoints yet: checking the mission"),
+            Engage::NoPosition => println!("No position: route not started"),
+        }
+    }
+
+    /// The last position, if it is recent enough to steer by.
+    fn fresh_nav(&self) -> Option<Nav> {
+        // `filter` keeps the value only if the test passes, like `x if test(x) else None`.
+        self.nav
+            .filter(|(_, at)| at.elapsed() < POSITION_TIMEOUT)
+            .map(|(nav, _)| nav)
+    }
+
+    /// One control cycle: guidance from the latest position, sent if the FMS is in control.
+    pub fn tick(&mut self) -> Result<()> {
+        let Some(nav) = self.fresh_nav() else {
+            if let Some((_, at)) = self.nav
+                && !self.position_lost
+            {
+                self.position_lost = true;
+                println!(
+                    "No position for {:.1} s: not commanding, ArduPlane keeps the last targets",
+                    at.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(());
+        };
+        if self.position_lost {
+            self.position_lost = false;
+            println!("Position back");
+        }
+
+        let status = format!(
+            "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
+            nav.alt_m,
+            nav.ground.speed_mps(),
+            nav.ground.track_deg(),
+            // The direction the wind comes from, as reported.
+            lnav::wrap_360(nav.wind.track_deg() + 180.0),
+            nav.wind.speed_mps(),
+        );
+
+        // The phases only move on while the FMS is in control.
+        let output = self.fms.update(nav, self.guided);
+        if self.fms.phase().name() != self.phase_name {
+            self.phase_name = self.fms.phase().name();
+            match self.fms.phase() {
+                Phase::Hold { .. } => println!("Route complete: holding at the last waypoint"),
+                other => println!("Phase: {}", other.name()),
+            }
+        }
+        let label = phase_label(self.fms.phase());
+        let Some(out) = output else {
+            println!("    {label} | {status}");
+            return Ok(());
+        };
+        let (g, v) = (out.lateral, out.vertical);
+        if self.guided {
+            let course = guided::change_course(self.target_system, g.course_deg, self.max_bank_deg);
+            self.connection.send(&self.me, &course)?;
+            let altitude = guided::change_altitude(self.target_system, v);
+            self.connection.send(&self.me, &altitude)?;
+        }
+        println!(
+            "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m | {status}",
+            if self.guided { "CMD" } else { "   " },
+            g.cross_track_m,
+            g.remaining_m,
+            g.course_deg,
+            format!("{:?}", v.mode).to_uppercase(),
+            v.alt_m,
+        );
+        Ok(())
+    }
+}
+
+fn print_plan(plan: &Plan) {
+    let altitudes: Vec<String> = plan
+        .waypoints
+        .iter()
+        .map(|wp| wp.alt_m.map_or("-".to_string(), |a| format!("{a:.0}")))
+        .collect();
+    println!(
+        "Mission: {} route waypoints, altitudes above home: {} m",
+        plan.waypoints.len(),
+        altitudes.join(", ")
+    );
+    for (seq, command) in &plan.skipped {
+        println!("  item {seq} skipped: {command:?}");
+    }
+    for seq in &plan.no_altitude {
+        println!("  item {seq}: altitude above terrain is not supported, ignored");
+    }
+}
+
+/// The phase and where in it, for the status line.
+fn phase_label(phase: &Phase) -> String {
+    match phase {
+        Phase::Enroute { route: r, .. } => format!(
+            "{} {} {}/{}",
+            phase.name(),
+            if r.is_turning() { "turn" } else { "leg " },
+            r.leg_number(),
+            r.leg_count()
+        ),
+        _ => format!("{:<16}", phase.name()),
+    }
+}

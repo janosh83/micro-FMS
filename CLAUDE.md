@@ -49,24 +49,33 @@ writing our own FMS is the point of the project.
 - `src/mission.rs`: downloads ArduPilot's mission (MISSION_REQUEST_LIST / COUNT / REQUEST_INT / ITEM_INT /
   ACK, 1 s timeout, 3 attempts) and picks the route: `NAV_WAYPOINT` items in global frames, without item 0
   (home on ArduPilot) and without 0,0 positions, as `Waypoint { point, alt_m }`. Altitude above home:
-  relative frames as they are, absolute frames minus item 0's altitude, terrain frames `None` (reported). 4 tests.
+  relative frames as they are, absolute frames minus item 0's altitude, terrain frames `None` (reported).
+  Replies come through a channel (`is_reply` picks them: MISSION_COUNT, MISSION_ITEM_INT); stale ones are
+  dropped before each download. 4 tests.
 - `src/config.rs`: `Settings { max_bank_deg, tuning }` read from `fms.toml` with `serde` + `toml`. Keys left out
   take the defaults; unknown keys, wrong types and out-of-range values (also NaN, and an arc bank not below the
   bank limit) are errors: custom `enum Error { Read, Parse, Invalid }` with `Display` and `From` for `?`.
   `load` gives `Ok(None)` for a missing file. A test keeps `fms.toml` equal to the defaults. 8 tests.
-- `src/link.rs`: `recv` and `recv_until(deadline)`, which handle the read timeouts.
+- `src/link.rs`: `recv`, which handles the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` (course over ground, bank limit) and `GUIDED_CHANGE_ALTITUDE`
   (relative frame, rate 0) as `COMMAND_INT`, 3 tests.
-- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz), `GPS_RAW_INT`
-  and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), downloads the mission at startup and on
-  every switch into GUIDED, and passes plan, measurements and mode to `Fms`. While GUIDED it sends the FMS's
-  course and altitude at 2 Hz. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track over
-  ground and wind.
-  Arcs are planned at 20° bank while ArduPlane may use 30°.
+- `src/main.rs`: reads the settings, waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz),
+  `GPS_RAW_INT` and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), then runs three scoped threads
+  (`thread::scope`, so they borrow the connection without `Arc`; it locks reading and writing separately):
+  `receive` reads everything, sending mission replies to `serve_downloads` and the rest to the control loop as
+  `Event`s over `mpsc` channels; `serve_downloads` downloads on request and sends back `Event::Mission`; the
+  main thread runs `run_control`: a tick every 500 ms on its own clock, events handled between ticks.
   Usage `fms [ADDRESS] [SETTINGS_FILE]`: reads the settings before connecting and prints them. A named file
   must exist; without one, `./fms.toml` is used if present, else the defaults. Any settings error stops it.
   `main` prints errors with `Display` (a `main` returning `Result` would print `Debug`).
   `GUIDED_P` is `heading_gain` in `fms.toml`: change it there if the parameter is changed on the aircraft.
+- `src/control.rs`: `Control`, the control loop's state, owned by the main thread only (no locks). Messages only
+  update it (mode, GPS fix, wind, position with its arrival time); `tick` runs `Fms::update` and, while GUIDED,
+  sends course and altitude. On a switch into GUIDED it engages at once with the plan it has (the mode change
+  cleared ArduPlane's targets) and requests a download; a changed plan arriving while GUIDED restarts the route.
+  A position older than 2 s is not used: no commands (ArduPlane keeps the last targets), reported once, and
+  "Position back" when it returns. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track
+  over ground and wind. Arcs are planned at 20° bank while ArduPlane may use 30°.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
   hence the download on entering GUIDED.
 - Hold tested in SITL, wind 7 m/s: orbit held within 21 m, groundspeed 15-30 m/s around it.
@@ -81,6 +90,9 @@ writing our own FMS is the point of the project.
 - VNAV tested in SITL (square at 80/120/60/60/100 m, wind 4 m/s): climbs and level-offs on time; the 120→60
   descent starts at its top of descent and trails the path by ~10 m (ArduPlane's sink limit), 70 m at the turn
   start, 60 m soon after. No command refused. Lateral within 12-24 m apart from the direct-to leg.
+- Threads tested in SITL: ticks 0.495-0.505 s apart. Plan changed in flight (new upload, LOITER, GUIDED):
+  resumed the old route at once, switched to the new plan 160 ms later when the download arrived. SITL
+  container paused 4 s (`docker pause`): "No position for 2.1 s: not commanding", "Position back" on resume.
 - Mission tested in SITL: triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and
   resume. Known weakness: if GUIDED is selected while flying away from waypoint 1, the direct leg starts
   behind the U-turn and the plane swings ~250 m off it before joining.
@@ -100,7 +112,8 @@ writing our own FMS is the point of the project.
 5. FMS settings from a file (`fms.toml` on the Pi: lookahead, banks, `GUIDED_P`, VNAV), so tuning at the
    field needs no rebuild; a broken file stops the FMS before it flies. (`serde`, custom errors) Done.
    The route is *not* loaded from a file: the plan stays in ArduPilot's mission (see below).
-6. Separate receiving from control. (threads, `mpsc`)
+6. Separate receiving from control. (threads, `mpsc`) Done: receive, mission and control threads; 2 Hz tick
+   on its own clock; no commands on a stale position; steering continues during mission downloads.
 7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
 
 Where the plan lives: in ArduPilot's mission, uploaded by QGroundControl (USB at the field, or telemetry

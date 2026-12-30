@@ -5,8 +5,11 @@
 //!   FMS -> MISSION_REQUEST_LIST          ArduPilot -> MISSION_COUNT(n)
 //!   FMS -> MISSION_REQUEST_INT(seq)      ArduPilot -> MISSION_ITEM_INT(seq)   for seq in 0..n
 //!   FMS -> MISSION_ACK(accepted)
+//!
+//! It runs in its own thread, so the FMS keeps steering during a download. The receiving thread
+//! passes it ArduPilot's mission replies through a channel; it sends with the shared connection.
 
-use crate::link::{self, Result};
+use crate::link::Result;
 use crate::lnav::Point;
 use crate::route::Waypoint;
 use mavlink::dialects::ardupilotmega::{
@@ -14,6 +17,7 @@ use mavlink::dialects::ardupilotmega::{
     MavCmd, MavFrame, MavMessage, MavMissionResult,
 };
 use mavlink::{MavConnection, MavHeader};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -29,17 +33,30 @@ pub struct Plan {
     pub no_altitude: Vec<u16>,
 }
 
-/// Downloads the whole mission from the aircraft.
+/// Whether `message` (from ArduPilot itself) belongs to a mission download.
+pub fn is_reply(message: &MavMessage) -> bool {
+    matches!(
+        message,
+        MavMessage::MISSION_COUNT(_) | MavMessage::MISSION_ITEM_INT(_)
+    )
+}
+
+/// Downloads the whole mission from the aircraft. `replies` delivers ArduPilot's messages that
+/// pass `is_reply`.
 pub fn download(
     connection: &impl MavConnection<MavMessage>,
+    replies: &Receiver<MavMessage>,
     me: &MavHeader,
     target_system: u8,
 ) -> Result<Vec<MISSION_ITEM_INT_DATA>> {
+    // Replies left over from an earlier, failed download would confuse this one.
+    while replies.try_recv().is_ok() {}
+
     let list = MavMessage::MISSION_REQUEST_LIST(MISSION_REQUEST_LIST_DATA {
         target_system,
         target_component: 1,
     });
-    let count = exchange(connection, me, target_system, &list, |m| match m {
+    let count = exchange(connection, replies, me, &list, |m| match m {
         MavMessage::MISSION_COUNT(c) => Some(c.count),
         _ => None,
     })?;
@@ -51,7 +68,7 @@ pub fn download(
             target_system,
             target_component: 1,
         });
-        let item = exchange(connection, me, target_system, &request, |m| match m {
+        let item = exchange(connection, replies, me, &request, |m| match m {
             MavMessage::MISSION_ITEM_INT(item) if item.seq == seq => Some(item.clone()),
             _ => None,
         })?;
@@ -72,20 +89,26 @@ pub fn download(
 /// `pick` is a closure, like a Python lambda: it returns `Some(value)` for the reply we want.
 fn exchange<T>(
     connection: &impl MavConnection<MavMessage>,
+    replies: &Receiver<MavMessage>,
     me: &MavHeader,
-    target_system: u8,
     request: &MavMessage,
     pick: impl Fn(&MavMessage) -> Option<T>,
 ) -> Result<T> {
     for _ in 0..ATTEMPTS {
         connection.send(me, request)?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
-        while let Some((header, message)) = link::recv_until(connection, deadline)? {
-            if header.system_id != u32::from(target_system) || header.component_id != 1 {
-                continue;
-            }
-            if let Some(value) = pick(&message) {
-                return Ok(value);
+        loop {
+            // `recv_timeout` sleeps until a message arrives or the time is up, like
+            // `queue.get(timeout=...)` in Python.
+            let left = deadline.saturating_duration_since(Instant::now());
+            match replies.recv_timeout(left) {
+                Ok(message) => {
+                    if let Some(value) = pick(&message) {
+                        return Ok(value);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => break, // resend
+                Err(RecvTimeoutError::Disconnected) => return Err("receiving stopped".into()),
             }
         }
     }
