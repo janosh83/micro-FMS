@@ -2,18 +2,21 @@
 //!
 //! Only the main thread touches it. The receiving and mission threads talk to it with `Event`s
 //! through a channel, so nothing here is shared between threads and nothing needs a lock.
-//! Messages only update the state; `tick` decides and commands, on its own clock.
+//! Messages only update the state; `tick` decides and commands, on its own clock, and publishes
+//! a snapshot for the web CDU.
 
 use crate::config::Settings;
-use crate::fms::{Engage, Fms, Nav, Phase};
+use crate::fms::{Engage, Fms, Nav, Output, Phase};
 use crate::guided;
 use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
+use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// An older position is not used: the FMS stops commanding, and ArduPlane keeps flying the
 /// last course and altitude it was sent.
@@ -42,6 +45,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     max_bank_deg: f64,
     /// Asks the mission thread for a download.
     downloads: Sender<()>,
+    /// The web CDU's copy of the state; only the latest one is kept.
+    web: watch::Sender<Snapshot>,
     fms: Fms,
     guided: bool,
     gps_fix: bool,
@@ -60,6 +65,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         target_system: u8,
         settings: Settings,
         downloads: Sender<()>,
+        web: watch::Sender<Snapshot>,
     ) -> Self {
         let fms = Fms::new(settings.tuning);
         Control {
@@ -68,6 +74,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             target_system,
             max_bank_deg: settings.max_bank_deg,
             downloads,
+            web,
             phase_name: fms.phase().name(),
             fms,
             guided: false,
@@ -197,25 +204,36 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             .map(|(nav, _)| nav)
     }
 
-    /// One control cycle: guidance from the latest position, sent if the FMS is in control.
+    /// One control cycle: guidance from the latest position, sent if the FMS is in control,
+    /// then a snapshot for the web CDU.
     pub fn tick(&mut self) -> Result<()> {
-        let Some(nav) = self.fresh_nav() else {
-            if let Some((_, at)) = self.nav
-                && !self.position_lost
-            {
-                self.position_lost = true;
-                println!(
-                    "No position for {:.1} s: not commanding, ArduPlane keeps the last targets",
-                    at.elapsed().as_secs_f64()
-                );
+        let output = match self.fresh_nav() {
+            Some(nav) => {
+                if self.position_lost {
+                    self.position_lost = false;
+                    println!("Position back");
+                }
+                self.steer(nav)?
             }
-            return Ok(());
+            None => {
+                if let Some((_, at)) = self.nav
+                    && !self.position_lost
+                {
+                    self.position_lost = true;
+                    println!(
+                        "No position for {:.1} s: not commanding, ArduPlane keeps the last targets",
+                        at.elapsed().as_secs_f64()
+                    );
+                }
+                None
+            }
         };
-        if self.position_lost {
-            self.position_lost = false;
-            println!("Position back");
-        }
+        self.publish(output);
+        Ok(())
+    }
 
+    /// Guidance for `nav`, sent while GUIDED, and printed.
+    fn steer(&mut self, nav: Nav) -> Result<Option<Output>> {
         let status = format!(
             "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
             nav.alt_m,
@@ -238,7 +256,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         let label = phase_label(self.fms.phase());
         let Some(out) = output else {
             println!("    {label} | {status}");
-            return Ok(());
+            return Ok(None);
         };
         let (g, v) = (out.lateral, out.vertical);
         if self.guided {
@@ -256,7 +274,27 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             format!("{:?}", v.mode).to_uppercase(),
             v.alt_m,
         );
-        Ok(())
+        Ok(Some(out))
+    }
+
+    /// Hands the web CDU a fresh snapshot. `send_replace` never blocks and works without a
+    /// receiver, so the web server can neither slow down nor stop the control loop.
+    fn publish(&self, output: Option<Output>) {
+        let mut snapshot =
+            Snapshot::of_fms(&self.fms, phase_label(self.fms.phase()).trim().to_string());
+        snapshot.guided = self.guided;
+        snapshot.aircraft = self.nav.map(|(nav, at)| web::Aircraft {
+            lat: nav.position.lat,
+            lon: nav.position.lon,
+            alt_m: nav.alt_m,
+            track_deg: nav.ground.track_deg(),
+            groundspeed_mps: nav.ground.speed_mps(),
+            age_s: at.elapsed().as_secs_f64(),
+        });
+        snapshot.wind = Some(web::Wind::from_velocity(self.wind));
+        snapshot.lateral = output.map(|o| o.lateral.into());
+        snapshot.vertical = output.map(|o| o.vertical.into());
+        self.web.send_replace(snapshot);
     }
 }
 

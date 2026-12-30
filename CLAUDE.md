@@ -62,15 +62,17 @@ writing our own FMS is the point of the project.
   relative frames as they are, absolute frames minus item 0's altitude, terrain frames `None` (reported).
   Replies come through a channel (`is_reply` picks them: MISSION_COUNT, MISSION_ITEM_INT); stale ones are
   dropped before each download. 4 tests.
-- `src/config.rs`: `Settings { max_bank_deg, tuning }` read from `fms.toml` with `serde` + `toml`. Keys left out
+- `src/config.rs`: `Settings { max_bank_deg, web_address, tuning }` (not `Copy`: it holds a `String`) read from `fms.toml` with `serde` + `toml`. Keys left out
   take the defaults; unknown keys, wrong types and out-of-range values (also NaN, a sharp turn bank not below the
   bank limit, an arc bank above the sharp turn bank) are errors: custom `enum Error { Read, Parse, Invalid }` with `Display` and `From` for `?`.
-  `load` gives `Ok(None)` for a missing file. A test keeps `fms.toml` equal to the defaults. 8 tests.
+  `web_address` must parse as `SocketAddr`. `load` gives `Ok(None)` for a missing file. A test keeps `fms.toml`
+  equal to the defaults. 9 tests.
 - `src/link.rs`: `recv`, which handles the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` (course over ground, bank limit) and `GUIDED_CHANGE_ALTITUDE`
   (relative frame, rate 0) as `COMMAND_INT`, 3 tests.
 - `src/main.rs`: reads the settings, waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz),
-  `GPS_RAW_INT` and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), then runs three scoped threads
+  `GPS_RAW_INT` and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), starts the web CDU thread
+  first, then runs three scoped threads
   (`thread::scope`, so they borrow the connection without `Arc`; it locks reading and writing separately):
   `receive` reads everything, sending mission replies to `serve_downloads` and the rest to the control loop as
   `Event`s over `mpsc` channels; `serve_downloads` downloads on request and sends back `Event::Mission`; the
@@ -85,7 +87,18 @@ writing our own FMS is the point of the project.
   cleared ArduPlane's targets) and requests a download; a changed plan arriving while GUIDED restarts the route.
   A position older than 2 s is not used: no commands (ArduPlane keeps the last targets), reported once, and
   "Position back" when it returns. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track
-  over ground and wind. Arcs are planned at 20° bank while ArduPlane may use 30°.
+  over ground and wind. Arcs are planned at 20° bank while ArduPlane may use 30°. Every tick (also with a
+  stale position) it publishes a `web::Snapshot` with `watch::Sender::send_replace`, which never blocks.
+- `src/web.rs`: the web CDU, read-only, and the only async code: a current-thread `tokio` runtime in its own
+  thread (`web::start`, `block_on`), `axum` with `GET /` (the page, compiled in with `include_str!`) and
+  `GET /api/state` (the latest `Snapshot` as JSON). View types of its own (`Snapshot`, `RouteView`,
+  `ArcView`, ...) with `Serialize` and `From` conversions, so the JSON does not follow internal changes. If it
+  cannot start (port taken) it prints why and the FMS carries on. Started before connecting. 3 tests.
+- `src/cdu.html`: the page. Self-contained (no internet: works on a phone at the field), polls
+  `/api/state` at 2 Hz, draws on a canvas in metres around the first point: route (active leg and turn in
+  magenta), plan waypoints with altitudes, hold, aircraft and its trail (kept in the browser, 5 min), commanded
+  course; panel with control (GUIDED / pilot), phase, LNAV, VNAV, aircraft, wind, position age. Canvas angle =
+  bearing - 90°.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
   hence the download on entering GUIDED.
 - Hold tested in SITL, wind 7 m/s: orbit held within 21 m, groundspeed 15-30 m/s around it.
@@ -132,7 +145,9 @@ writing our own FMS is the point of the project.
    The route is *not* loaded from a file: the plan stays in ArduPilot's mission (see below).
 6. Separate receiving from control. (threads, `mpsc`) Done: receive, mission and control threads; 2 Hz tick
    on its own clock; no commands on a stale position; steering continues during mission downloads.
-7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
+7. **In progress:** web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
+   Done (7a): read-only page with canvas map, modes panel, JSON state at 2 Hz. Next (7b): server-sent events
+   instead of polling, an event log (phase changes, refused commands); maybe map tiles when online.
 
 Where the plan lives: in ArduPilot's mission, uploaded by QGroundControl (USB at the field, or telemetry
 radio, also in flight), stored on the board, downloaded by the FMS on every switch into GUIDED. No network
@@ -159,13 +174,15 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 - FMS heartbeats may hide a lost ground station from ArduPilot's GCS failsafe. Settle the IDs and
   test this on the ground before flying.
 - Geofence and return-to-launch are configured in ArduPilot, independent of this code.
+- The web CDU is read-only and listens on every network by default (`web_address`). Before it accepts any
+  input (plan changes, tuning), decide who may use it: anyone on the Pi's network could reach it.
 
 ## MAVLink notes
 
 - Crate `mavlink` 0.21. Its API changes between versions, so many online examples will not compile.
   Default features are off; only `std`, `dialect-ardupilotmega` (includes common) and the TCP, UDP and
-  serial transports are on. Its `serde` feature stays off: the settings use `serde` directly. Turn it on
-  only if the web CDU needs to serialize MAVLink messages.
+  serial transports are on. Its `serde` feature stays off: the settings and the CDU's view types use `serde`
+  directly. Turn it on only if the web CDU needs to serialize MAVLink messages.
 - The connection ignored MAVLink 1 in testing. Real board: set `SERIALx_PROTOCOL = 2` on the Pi's port.
 - `MavHeader.system_id` is `u32`, but `target_system` in messages is `u8`.
 - Without default features there are no MAVLink 2 extension fields (feature `mav2-message-extensions`):
@@ -219,7 +236,7 @@ Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 C
 cargo test                                     # on the Mac
 cargo clippy
 docker compose run --rm build                  # compile the FMS for the Pi (arm64 Linux)
-docker compose up                              # SITL + FMS on the simulated Pi
+docker compose up                              # SITL + FMS on the simulated Pi; CDU on http://localhost:8080
 docker compose up sitl                         # SITL only; then run the FMS on the Mac:
 cargo run -- tcpout:127.0.0.1:5760
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # ground station to arm, takeoff, set modes
@@ -230,6 +247,8 @@ docker compose run --rm pi bash                # shell on the simulated Pi
 `cargo run` without an argument listens on `udpin:0.0.0.0:14550`. The settings file is the second
 argument; on the Mac `cargo run` picks up the repo's `fms.toml`, and `docker compose up` passes it to the
 simulated Pi. On the real Pi edit it over SSH (or copy it with `scp`) and restart the FMS.
+The web CDU is at `http://<computer>:8080/` (`web_address` in `fms.toml`): `localhost` on the Mac, the Pi's
+address on its network.
 
 `docker compose up` does not recompile: after a code change run `docker compose run --rm build` first,
 or the simulated Pi runs the old binary. Likewise `docker/sitl/run-sitl.sh` is copied into the image:

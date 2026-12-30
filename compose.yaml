@@ -34,6 +34,8 @@ services:
     cpus: 1
     depends_on:
       - sitl
+    ports:
+      - "8080:8080" # web CDU: http://localhost:8080 on the Mac
     command: /home/pi/target/release/fms tcpout:sitl:5760 /home/pi/micro-FMS/fms.toml
 
   build:

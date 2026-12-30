@@ -95,6 +95,21 @@ impl Route {
         self
     }
 
+    /// The route's points: the start of the direct leg, then the plan's waypoints.
+    pub fn points(&self) -> &[Point] {
+        &self.waypoints
+    }
+
+    /// Index of the active leg's start point in `points`.
+    pub fn active_leg(&self) -> usize {
+        self.active
+    }
+
+    /// The turn being flown onto the active leg, if any.
+    pub fn turn(&self) -> Option<Arc> {
+        self.turn
+    }
+
     /// Leg number, counted from 1 for display. Past the end it equals the number of legs + 1.
     pub fn leg_number(&self) -> usize {
         self.active + 1

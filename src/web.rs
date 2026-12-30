@@ -1,0 +1,301 @@
+//! Web CDU: a read-only page showing the route, the aircraft and the active modes.
+//!
+//! This is the only async code. It runs a `tokio` runtime in a thread of its own; the rest of
+//! the FMS stays synchronous. The control loop publishes a `Snapshot` twice a second through a
+//! `tokio::sync::watch` channel, which ordinary code can write to and which keeps only the
+//! latest value; the handlers read that copy. Nothing the browser sends can reach the aircraft.
+//!
+//! If the server cannot start (say, the port is taken) it says so, and the FMS flies on.
+
+use crate::fms::{Fms, Phase};
+use crate::lnav::{self, Arc, Guidance, Orbit, Point, Velocity};
+use crate::vnav;
+use axum::Router;
+use axum::extract::State;
+use axum::response::{Html, Json};
+use axum::routing::get;
+use serde::Serialize;
+use std::thread;
+use tokio::sync::watch;
+
+/// Everything the page shows, as the control loop last saw it. These are view types of their
+/// own, so the JSON format does not change whenever the navigation types do. `Serialize` is the
+/// mirror of `Deserialize` in `config.rs`: serde writes the code that turns it into JSON.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Snapshot {
+    /// False until the aircraft has been found.
+    pub connected: bool,
+    pub guided: bool,
+    pub phase: String,
+    pub aircraft: Option<Aircraft>,
+    pub wind: Option<Wind>,
+    pub lateral: Option<Lateral>,
+    pub vertical: Option<Vertical>,
+    /// The mission's waypoints.
+    pub plan: Vec<Fix>,
+    pub route: Option<RouteView>,
+    pub hold: Option<Circle>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LatLon {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Fix {
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Aircraft {
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: f64,
+    pub track_deg: f64,
+    pub groundspeed_mps: f64,
+    /// Seconds since the position arrived.
+    pub age_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Wind {
+    /// The direction it blows from, as pilots and ArduPilot give it.
+    pub from_deg: f64,
+    pub speed_mps: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Lateral {
+    pub cross_track_m: f64,
+    pub remaining_m: f64,
+    pub course_deg: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Vertical {
+    pub mode: String,
+    pub target_alt_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteView {
+    /// Start of the direct leg, then the plan's waypoints.
+    pub points: Vec<LatLon>,
+    /// Index in `points` where the active leg starts.
+    pub active_leg: usize,
+    pub turn: Option<ArcView>,
+}
+
+/// An arc as the page draws it: bearings clockwise from north, as seen from the centre.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ArcView {
+    pub center: LatLon,
+    pub radius_m: f64,
+    pub start_bearing_deg: f64,
+    /// Positive = clockwise (right turn).
+    pub sweep_deg: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Circle {
+    pub center: LatLon,
+    pub radius_m: f64,
+    pub clockwise: bool,
+}
+
+/// `From` conversions, like the ones for errors in `config.rs`: `point.into()` gives a `LatLon`.
+impl From<Point> for LatLon {
+    fn from(p: Point) -> Self {
+        LatLon {
+            lat: p.lat,
+            lon: p.lon,
+        }
+    }
+}
+
+impl From<Arc> for ArcView {
+    fn from(a: Arc) -> Self {
+        ArcView {
+            center: a.center.into(),
+            radius_m: a.radius_m,
+            start_bearing_deg: a.start_bearing_deg,
+            sweep_deg: a.sweep_deg,
+        }
+    }
+}
+
+impl From<Orbit> for Circle {
+    fn from(o: Orbit) -> Self {
+        Circle {
+            center: o.center.into(),
+            radius_m: o.radius_m,
+            clockwise: o.clockwise,
+        }
+    }
+}
+
+impl From<Guidance> for Lateral {
+    fn from(g: Guidance) -> Self {
+        Lateral {
+            cross_track_m: g.cross_track_m,
+            remaining_m: g.remaining_m,
+            course_deg: g.course_deg,
+        }
+    }
+}
+
+impl From<vnav::Target> for Vertical {
+    fn from(t: vnav::Target) -> Self {
+        Vertical {
+            mode: format!("{:?}", t.mode).to_uppercase(),
+            target_alt_m: t.alt_m,
+        }
+    }
+}
+
+impl Wind {
+    pub fn from_velocity(wind: Velocity) -> Self {
+        Wind {
+            from_deg: lnav::wrap_360(wind.track_deg() + 180.0),
+            speed_mps: wind.speed_mps(),
+        }
+    }
+}
+
+impl Snapshot {
+    /// The plan, route and hold as the FMS has them; the caller fills in the rest.
+    pub fn of_fms(fms: &Fms, phase_label: String) -> Self {
+        let plan = fms
+            .plan()
+            .iter()
+            .map(|wp| Fix {
+                lat: wp.point.lat,
+                lon: wp.point.lon,
+                alt_m: wp.alt_m,
+            })
+            .collect();
+        let (route, hold) = match fms.phase() {
+            Phase::Standby => (None, None),
+            Phase::Enroute { route, .. } => (
+                Some(RouteView {
+                    points: route.points().iter().map(|&p| p.into()).collect(),
+                    active_leg: route.active_leg(),
+                    turn: route.turn().map(ArcView::from),
+                }),
+                None,
+            ),
+            Phase::Hold { orbit, .. } => (None, Some((*orbit).into())),
+        };
+        Snapshot {
+            connected: true,
+            phase: phase_label,
+            plan,
+            route,
+            hold,
+            ..Snapshot::default()
+        }
+    }
+}
+
+/// Starts the web CDU in a thread of its own. Returns at once.
+pub fn start(address: String, snapshots: watch::Receiver<Snapshot>) {
+    let spawned = thread::Builder::new()
+        .name("web".to_string())
+        .spawn(move || {
+            if let Err(e) = serve(&address, snapshots) {
+                println!("Web CDU stopped ({address}): {e}. The FMS carries on without it.");
+            }
+        });
+    if let Err(e) = spawned {
+        println!("Web CDU not started: {e}");
+    }
+}
+
+/// Runs the server until it fails. `block_on` is the bridge from ordinary code into async: it
+/// runs the `async` block to completion on this thread, like `asyncio.run()` in Python.
+fn serve(address: &str, snapshots: watch::Receiver<Snapshot>) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        // `.await` pauses here until the socket is bound, letting other tasks run meanwhile.
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        println!("Web CDU on http://{address}");
+        let app = Router::new()
+            .route("/", get(page))
+            .route("/api/state", get(state))
+            .with_state(snapshots);
+        axum::serve(listener, app).await
+    })
+}
+
+/// The page itself is compiled into the program, so the Pi needs no files beside it.
+async fn page() -> Html<&'static str> {
+    Html(include_str!("cdu.html"))
+}
+
+/// An `async fn` is a function whose body can pause at `.await`; axum calls it for each request.
+/// `State(snapshots)` is a pattern: axum hands over the receiver given to `with_state`.
+async fn state(State(snapshots): State<watch::Receiver<Snapshot>>) -> Json<Snapshot> {
+    Json(snapshots.borrow().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::{Tuning, Waypoint};
+
+    #[test]
+    fn wind_is_shown_as_where_it_blows_from() {
+        let w = Wind::from_velocity(Velocity::wind_from(300.0, 7.0));
+        assert!((w.from_deg - 300.0).abs() < 1e-9);
+        assert!((w.speed_mps - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn snapshot_shows_the_route_once_started() {
+        let mut fms = Fms::new(Tuning::default());
+        let wp = |lat| Waypoint {
+            point: Point { lat, lon: 16.0 },
+            alt_m: Some(80.0),
+        };
+        fms.set_plan(vec![wp(49.01), wp(49.02)]);
+        let s = Snapshot::of_fms(&fms, "STANDBY".to_string());
+        assert_eq!(s.plan.len(), 2);
+        assert!(s.route.is_none());
+
+        let nav = crate::fms::Nav {
+            position: Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+            ground: Velocity::towards(0.0, 20.0),
+            wind: Velocity::CALM,
+            alt_m: 50.0,
+        };
+        fms.engage(Some(nav));
+        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string()).route.unwrap();
+        // The start of the direct leg, then both waypoints.
+        assert_eq!(route.points.len(), 3);
+        assert_eq!(route.active_leg, 0);
+    }
+
+    #[test]
+    fn state_handler_returns_the_latest_snapshot() {
+        let (tx, rx) = watch::channel(Snapshot::default());
+        tx.send_replace(Snapshot {
+            phase: "HOLD".to_string(),
+            ..Snapshot::default()
+        });
+        // A handler is a future: it needs a runtime to run, even in a test.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let Json(s) = runtime.block_on(state(State(rx)));
+        assert_eq!(s.phase, "HOLD");
+    }
+}

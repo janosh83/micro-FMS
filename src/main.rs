@@ -3,12 +3,15 @@
 //! targets, only while the pilot has selected GUIDED. This file starts things up and runs the
 //! threads; the decisions are in `fms.rs`, the control loop's state in `control.rs`.
 //!
-//! Three threads:
+//! Four threads:
 //! ```text
 //!   receive ── mission replies ──> mission downloads ──┐
 //!      │                               ^               │ Event::Mission
 //!      │ Event::Message                │ request       v
 //!      └────────────────────────> control loop (main thread, 2 Hz tick) ──> commands
+//!                                                      │ Snapshot (watch)
+//!                                                      v
+//!                                            web CDU (async, tokio) ──> browser
 //! ```
 //! They share only the connection (it locks reading and writing separately) and talk through
 //! channels: each value sent is moved to the receiving thread, so no data is shared.
@@ -22,6 +25,7 @@ mod lnav;
 mod mission;
 mod route;
 mod vnav;
+mod web;
 
 use control::{Control, Event};
 use link::{Result, recv};
@@ -111,6 +115,9 @@ fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let address = args.next().unwrap_or_else(|| DEFAULT_ADDRESS.to_string());
     let settings = load_settings(args.next().as_deref())?;
+    // Started first, so the page answers (showing "no aircraft") while we wait for one.
+    let (web_tx, web_rx) = tokio::sync::watch::channel(web::Snapshot::default());
+    web::start(settings.web_address.clone(), web_rx);
     let connection = mavlink::connect::<MavMessage>(&address)?;
     println!("Waiting for aircraft on {address}");
 
@@ -171,7 +178,7 @@ fn run() -> Result<()> {
                 mission_events,
             )
         });
-        let mut control = Control::new(connection, me, target_system, settings, downloads);
+        let mut control = Control::new(connection, me, target_system, settings, downloads, web_tx);
         control.request_download();
         run_control(&mut control, events)
         // Returning drops `control` and `events`, so the other threads find their channels

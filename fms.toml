@@ -5,6 +5,10 @@
 # Bank limit sent to ArduPlane with every course, degrees. ArduPlane also caps it at ROLL_LIMIT_DEG.
 max_bank_deg = 30.0
 
+# Web CDU (read-only): open http://<this address>/ in a browser. 0.0.0.0 = on every network the
+# computer is on; 127.0.0.1:8080 = only on this computer.
+web_address = "0.0.0.0:8080"
+
 [tuning]
 # How hard to steer back to the track: lookahead = this × groundspeed (at least 30 m).
 # Shorter overshoots, longer is sluggish.

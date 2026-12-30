@@ -8,11 +8,15 @@ use serde::Deserialize;
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+/// Not `Copy`, unlike `Tuning`: a `String` owns memory on the heap, so copying it means
+/// `.clone()`, said out loud.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Bank limit sent to ArduPlane with every course. ArduPlane also caps it at `ROLL_LIMIT_DEG`.
     pub max_bank_deg: f64,
+    /// Where the web CDU listens, `address:port`.
+    pub web_address: String,
     /// The `[tuning]` table.
     pub tuning: Tuning,
 }
@@ -21,6 +25,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             max_bank_deg: 30.0,
+            web_address: "0.0.0.0:8080".to_string(),
             tuning: Tuning::default(),
         }
     }
@@ -114,6 +119,12 @@ impl Settings {
         check("tuning.heading_gain", t.heading_gain, 100.0, 50000.0);
         check("tuning.descent_rate_mps", t.descent_rate_mps, 0.5, 10.0);
         check("tuning.min_alt_m", t.min_alt_m, 0.0, 500.0);
+        if let Err(e) = self.web_address.parse::<std::net::SocketAddr>() {
+            problems.push(format!(
+                "web_address = \"{}\" is not address:port ({e})",
+                self.web_address
+            ));
+        }
         if t.sharp_turn_bank_deg >= self.max_bank_deg {
             problems.push(format!(
                 "tuning.sharp_turn_bank_deg ({}) must be below max_bank_deg ({}), leaving bank to correct with",
@@ -161,6 +172,12 @@ mod tests {
         let e = parse("[tuning]\nheading_gian = 4000.0\n").unwrap_err();
         assert!(matches!(e, Error::Parse(_)), "{e}");
         assert!(e.to_string().contains("heading_gian"), "{e}");
+    }
+
+    #[test]
+    fn web_address_needs_a_port() {
+        let e = parse("web_address = \"0.0.0.0\"").unwrap_err();
+        assert!(e.to_string().contains("web_address"), "{e}");
     }
 
     #[test]

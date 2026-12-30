@@ -92,6 +92,11 @@ impl Fms {
         &self.phase
     }
 
+    /// The plan from the aircraft's mission.
+    pub fn plan(&self) -> &[Waypoint] {
+        &self.plan
+    }
+
     /// A plan from the aircraft's mission. If it differs from the current one, the FMS goes back
     /// to `Standby` and starts it at the next engage. Returns whether it changed.
     pub fn set_plan(&mut self, plan: Vec<Waypoint>) -> bool {
