@@ -1,12 +1,15 @@
-//! FMS, step 3: flies the waypoints of ArduPilot's stored mission as a route, with arcs at the
-//! corners, by sending course targets. Only while the pilot has selected GUIDED.
+//! FMS, step 4: flies the waypoints of ArduPilot's stored mission as a route, with arcs at the
+//! corners, then holds at the last waypoint. Sends course targets, only while the pilot has
+//! selected GUIDED. This file does the MAVLink side; the decisions are in `fms.rs`.
 
+mod fms;
 mod guided;
 mod link;
 mod lnav;
 mod mission;
 mod route;
 
+use fms::{Engage, Fms, Nav, Phase};
 use link::{Result, recv};
 use lnav::{Point, Velocity};
 use mavlink::dialects::ardupilotmega::{
@@ -14,7 +17,7 @@ use mavlink::dialects::ardupilotmega::{
     MavResult, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
-use route::{Route, Tuning};
+use route::Tuning;
 use std::time::{Duration, Instant};
 
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
@@ -72,27 +75,18 @@ fn load_plan(
     }
 }
 
-/// A route that flies from the aircraft's position direct to the first waypoint, then the plan.
-fn start_route(plan: &[Point], position: Option<Point>) -> Option<Route> {
-    let Some(position) = position else {
-        println!("No position yet: route not started");
-        return None;
-    };
-    if plan.is_empty() {
-        println!("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
-        return None;
+/// The phase and where in it, for the status line.
+fn phase_label(phase: &Phase) -> String {
+    match phase {
+        Phase::Enroute(r) => format!(
+            "{} {} {}/{}",
+            phase.name(),
+            if r.is_turning() { "turn" } else { "leg " },
+            r.leg_number(),
+            r.leg_count()
+        ),
+        _ => format!("{:<16}", phase.name()),
     }
-    // `once` + `chain` builds [position, plan...] without changing `plan`, like
-    // `[position] + plan` in Python.
-    let waypoints = std::iter::once(position)
-        .chain(plan.iter().copied())
-        .collect();
-    let route = Route::new(waypoints, TUNING)?;
-    println!(
-        "Route started: direct to waypoint 1, {} legs",
-        route.leg_count()
-    );
-    Some(route)
 }
 
 fn main() -> Result<()> {
@@ -137,12 +131,14 @@ fn main() -> Result<()> {
     // ArduPilot's own wind estimate; it only becomes meaningful once flying.
     request_interval(&connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
 
-    let mut plan = load_plan(&connection, &me, target_system).unwrap_or_default();
-    let mut route: Option<Route> = None;
-    let mut finish_reported = false;
+    let mut fms = Fms::new(TUNING);
+    if let Some(plan) = load_plan(&connection, &me, target_system) {
+        fms.set_plan(plan);
+    }
+    let mut phase_name = fms.phase().name();
     let mut guided = false;
     let mut gps_fix = false;
-    let mut position: Option<Point> = None;
+    let mut nav: Option<Nav> = None;
     let mut wind = Velocity::CALM;
     let mut last_sent: Option<Instant> = None;
 
@@ -166,22 +162,18 @@ fn main() -> Result<()> {
                 println!("GUIDED: FMS is steering");
 
                 // Fetch the mission again: the pilot may have uploaded a new plan meanwhile.
-                if let Some(new_plan) = load_plan(&connection, &me, target_system)
-                    && new_plan != plan
-                {
-                    plan = new_plan;
-                    route = None;
+                if let Some(plan) = load_plan(&connection, &me, target_system) {
+                    fms.set_plan(plan);
                 }
-                // Resume an unfinished route of the same plan, otherwise start again.
-                match &mut route {
-                    Some(r) if !r.is_finished() => {
-                        r.resume();
-                        println!("Resuming leg {}/{}", r.leg_number(), r.leg_count());
+                match fms.engage(nav) {
+                    Engage::Started { legs } => {
+                        println!("Route started: direct to waypoint 1, {legs} legs")
                     }
-                    _ => {
-                        route = start_route(&plan, position);
-                        finish_reported = false;
-                    }
+                    Engage::Resumed { leg, legs } => println!("Resuming leg {leg}/{legs}"),
+                    Engage::NoWaypoints => println!(
+                        "No waypoints: upload a plan from QGroundControl, then select GUIDED again"
+                    ),
+                    Engage::NoPosition => println!("No position yet: route not started"),
                 }
             }
             MavMessage::COMMAND_ACK(ack)
@@ -210,7 +202,17 @@ fn main() -> Result<()> {
                     lat: f64::from(p.lat) / 1e7,
                     lon: f64::from(p.lon) / 1e7,
                 };
-                position = Some(here);
+                // vx is north and vy east, both in cm/s.
+                let ground = Velocity {
+                    north_mps: f64::from(p.vx) / 100.0,
+                    east_mps: f64::from(p.vy) / 100.0,
+                };
+                let now = Nav {
+                    position: here,
+                    ground,
+                    wind,
+                };
+                nav = Some(now);
 
                 // Twice a second is plenty: each command also resets ArduPlane's heading integrator.
                 if last_sent.is_some_and(|t| t.elapsed() < SEND_INTERVAL) {
@@ -218,11 +220,6 @@ fn main() -> Result<()> {
                 }
                 last_sent = Some(Instant::now());
 
-                // vx is north and vy east, both in cm/s.
-                let ground = Velocity {
-                    north_mps: f64::from(p.vx) / 100.0,
-                    east_mps: f64::from(p.vy) / 100.0,
-                };
                 let status = format!(
                     "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
                     f64::from(p.relative_alt) / 1000.0,
@@ -233,24 +230,18 @@ fn main() -> Result<()> {
                     wind.speed_mps(),
                 );
 
-                // `as_mut` borrows the route inside the Option, so `update` can change it in place.
-                let Some(r) = route.as_mut() else {
-                    println!("    no route | {status}");
-                    continue;
-                };
-                // The route only moves on while the FMS is in control.
-                let guidance = if guided {
-                    r.update(here, ground, wind)
-                } else {
-                    r.preview(here, ground)
-                };
-                let Some(g) = guidance else {
-                    if !finish_reported {
-                        finish_reported = true;
-                        println!(
-                            "Route complete. ArduPlane keeps the last course: switch to LOITER or RTL."
-                        );
+                // The phases only move on while the FMS is in control.
+                let guidance = fms.update(now, guided);
+                if fms.phase().name() != phase_name {
+                    phase_name = fms.phase().name();
+                    match fms.phase() {
+                        Phase::Hold(_) => println!("Route complete: holding at the last waypoint"),
+                        other => println!("Phase: {}", other.name()),
                     }
+                }
+                let label = phase_label(fms.phase());
+                let Some(g) = guidance else {
+                    println!("    {label} | {status}");
                     continue;
                 };
                 if guided {
@@ -260,11 +251,8 @@ fn main() -> Result<()> {
                     )?;
                 }
                 println!(
-                    "{} {} {}/{} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {status}",
+                    "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {status}",
                     if guided { "CMD" } else { "   " },
-                    if r.is_turning() { "turn" } else { "leg " },
-                    r.leg_number(),
-                    r.leg_count(),
                     g.cross_track_m,
                     g.remaining_m,
                     g.course_deg,

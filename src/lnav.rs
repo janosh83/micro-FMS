@@ -67,24 +67,83 @@ impl Arc {
     ///
     /// `lead_deg` is added to the circle's tangent in the direction of the turn. The autopilot
     /// banks in proportion to course error, so holding the turn's bank needs a steady error: see
-    /// `lead_for_bank_deg`. Without it the aircraft would trail the tangent and drift outside.
+    /// `circle_lead_deg`. Without it the aircraft would trail the tangent and drift outside.
     pub fn guide(&self, aircraft: Point, lookahead_m: f64, lead_deg: f64) -> Guidance {
         let dir = self.sweep_deg.signum();
-        let (e, n) = offset_m(self.center, aircraft);
-        let bearing = e.atan2(n).to_degrees();
+        let c = follow_circle(
+            self.center,
+            self.radius_m,
+            dir,
+            aircraft,
+            lookahead_m,
+            lead_deg,
+        );
         // Angle covered so far. Wrapped to -90..270 so a 180° turn is not mistaken for 0°.
-        let swept = ((bearing - self.start_bearing_deg) * dir + 90.0).rem_euclid(360.0) - 90.0;
-
-        // Outside the circle is left of the path in a right turn, right of it in a left turn.
-        let cross_track_m = (self.radius_m - e.hypot(n)) * dir;
-        let tangent = bearing + 90.0 * dir;
-        let course = tangent + lead_deg * dir - (cross_track_m / lookahead_m).atan().to_degrees();
-
+        let swept =
+            ((c.bearing_deg - self.start_bearing_deg) * dir + 90.0).rem_euclid(360.0) - 90.0;
         Guidance {
-            cross_track_m,
+            cross_track_m: c.cross_track_m,
             remaining_m: self.radius_m * (self.sweep_deg.abs() - swept).to_radians(),
-            course_deg: course.rem_euclid(360.0),
+            course_deg: c.course_deg,
         }
+    }
+}
+
+/// A circle flown round and round: a hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Orbit {
+    pub center: Point,
+    pub radius_m: f64,
+    pub clockwise: bool,
+}
+
+impl Orbit {
+    /// Like `Arc::guide`, for a circle without end: `remaining_m` is always 0.
+    pub fn guide(&self, aircraft: Point, lookahead_m: f64, lead_deg: f64) -> Guidance {
+        let dir = if self.clockwise { 1.0 } else { -1.0 };
+        let c = follow_circle(
+            self.center,
+            self.radius_m,
+            dir,
+            aircraft,
+            lookahead_m,
+            lead_deg,
+        );
+        Guidance {
+            cross_track_m: c.cross_track_m,
+            remaining_m: 0.0,
+            course_deg: c.course_deg,
+        }
+    }
+}
+
+/// Where the aircraft is relative to a circle, and the course that follows it.
+struct OnCircle {
+    /// Bearing of the aircraft from the centre, -180..180.
+    bearing_deg: f64,
+    cross_track_m: f64,
+    course_deg: f64,
+}
+
+/// Steering along a circle; `dir` is 1 for clockwise, -1 for anticlockwise.
+fn follow_circle(
+    center: Point,
+    radius_m: f64,
+    dir: f64,
+    aircraft: Point,
+    lookahead_m: f64,
+    lead_deg: f64,
+) -> OnCircle {
+    let (e, n) = offset_m(center, aircraft);
+    let bearing_deg = e.atan2(n).to_degrees();
+    // Outside the circle is left of the path when going clockwise, right of it anticlockwise.
+    let cross_track_m = (radius_m - e.hypot(n)) * dir;
+    let tangent = bearing_deg + 90.0 * dir;
+    let course = tangent + lead_deg * dir - (cross_track_m / lookahead_m).atan().to_degrees();
+    OnCircle {
+        bearing_deg,
+        cross_track_m,
+        course_deg: course.rem_euclid(360.0),
     }
 }
 
@@ -93,6 +152,15 @@ pub fn bank_for_turn_deg(speed_mps: f64, radius_m: f64) -> f64 {
     (speed_mps.powi(2) / (GRAVITY * radius_m))
         .atan()
         .to_degrees()
+}
+
+/// The lead to fly a circle of `radius_m` at `groundspeed_mps` with a heading controller of gain
+/// `gain_cd_per_rad`: the course error that holds the bank this circle needs.
+pub fn circle_lead_deg(groundspeed_mps: f64, radius_m: f64, gain_cd_per_rad: f64) -> f64 {
+    lead_for_bank_deg(
+        bank_for_turn_deg(groundspeed_mps, radius_m),
+        gain_cd_per_rad,
+    )
 }
 
 /// Upper limit for the arc lead, so a very tight turn does not ask for an absurd course.
@@ -314,6 +382,29 @@ mod tests {
         // Left turn from 90 to 0 turns away from 180.
         let start = groundspeed_on_track(90.0, 20.0, wind);
         assert!((max_groundspeed_in_turn(90.0, -90.0, 20.0, wind) - start).abs() < 1e-9);
+    }
+
+    #[test]
+    fn orbit_follows_the_circle_both_ways() {
+        let center = NORTHBOUND.from;
+        let north_of_center = destination(center, 0.0, 100.0);
+        let cw = Orbit {
+            center,
+            radius_m: 100.0,
+            clockwise: true,
+        };
+        let g = cw.guide(north_of_center, 75.0, 20.0);
+        assert!(g.cross_track_m.abs() < 1e-6);
+        assert!((g.course_deg - 110.0).abs() < 1e-6); // tangent east (90°) + lead
+        let ccw = Orbit {
+            clockwise: false,
+            ..cw
+        };
+        let g = ccw.guide(north_of_center, 75.0, 20.0);
+        assert!((g.course_deg - 250.0).abs() < 1e-6); // tangent west (270°) - lead
+        // Inside the clockwise circle is right of its path: steer left, out towards it.
+        let inside = cw.guide(destination(center, 0.0, 60.0), 75.0, 20.0);
+        assert!(inside.cross_track_m > 0.0 && inside.course_deg < 110.0);
     }
 
     #[test]

@@ -20,6 +20,12 @@ pub struct Tuning {
 /// Floor for the lookahead distance, so a slow aircraft does not steer back to track too hard.
 const MIN_LOOKAHEAD_M: f64 = 30.0;
 
+impl Tuning {
+    pub fn lookahead_m(&self, groundspeed_mps: f64) -> f64 {
+        (groundspeed_mps * self.lookahead_s).max(MIN_LOOKAHEAD_M)
+    }
+}
+
 pub struct Route {
     waypoints: Vec<Point>,
     /// Index of the waypoint the active leg starts from; the leg ends at `active + 1`.
@@ -43,10 +49,6 @@ impl Route {
         })
     }
 
-    fn lookahead_m(&self, groundspeed_mps: f64) -> f64 {
-        (groundspeed_mps * self.tuning.lookahead_s).max(MIN_LOOKAHEAD_M)
-    }
-
     /// Leg number, counted from 1 for display. Past the end it equals the number of legs + 1.
     pub fn leg_number(&self) -> usize {
         self.active + 1
@@ -56,9 +58,11 @@ impl Route {
         self.waypoints.len() - 1
     }
 
-    /// True once the last waypoint has been passed.
-    pub fn is_finished(&self) -> bool {
-        self.active >= self.leg_count()
+    /// The final leg, ending at the last waypoint.
+    pub fn last_leg(&self) -> Leg {
+        // `new` guarantees at least two waypoints, so this cannot fail.
+        self.leg(self.leg_count() - 1)
+            .expect("a route has at least one leg")
     }
 
     /// Continues after the pilot had control. A turn that was under way is dropped: the aircraft
@@ -84,14 +88,13 @@ impl Route {
     /// Guidance on an arc: the course leads by the error the autopilot needs to hold the bank
     /// of this turn at the current groundspeed.
     fn guide_arc(&self, arc: Arc, aircraft: Point, groundspeed_mps: f64) -> Guidance {
-        let bank = lnav::bank_for_turn_deg(groundspeed_mps, arc.radius_m);
-        let lead = lnav::lead_for_bank_deg(bank, self.tuning.heading_gain);
-        arc.guide(aircraft, self.lookahead_m(groundspeed_mps), lead)
+        let lead = lnav::circle_lead_deg(groundspeed_mps, arc.radius_m, self.tuning.heading_gain);
+        arc.guide(aircraft, self.tuning.lookahead_m(groundspeed_mps), lead)
     }
 
     /// Guidance without moving on through the route: for watching outside GUIDED.
     pub fn preview(&self, aircraft: Point, ground: Velocity) -> Option<Guidance> {
-        let lookahead_m = self.lookahead_m(ground.speed_mps());
+        let lookahead_m = self.tuning.lookahead_m(ground.speed_mps());
         match self.turn {
             Some(arc) => Some(self.guide_arc(arc, aircraft, ground.speed_mps())),
             None => Some(self.leg(self.active)?.guide(aircraft, lookahead_m)),
@@ -111,7 +114,7 @@ impl Route {
         ground: Velocity,
         wind: Velocity,
     ) -> Option<Guidance> {
-        let lookahead_m = self.lookahead_m(ground.speed_mps());
+        let lookahead_m = self.tuning.lookahead_m(ground.speed_mps());
 
         // `if let` copies the Arc out (it is `Copy`), so we may still change `self.turn` below.
         if let Some(arc) = self.turn {
@@ -255,8 +258,8 @@ mod tests {
     #[test]
     fn lookahead_grows_with_speed() {
         let r = north_then_east();
-        assert_eq!(r.lookahead_m(0.0), MIN_LOOKAHEAD_M);
-        assert_eq!(r.lookahead_m(20.0), 100.0);
+        assert_eq!(r.tuning.lookahead_m(0.0), MIN_LOOKAHEAD_M);
+        assert_eq!(r.tuning.lookahead_m(20.0), 100.0);
     }
 
     #[test]
