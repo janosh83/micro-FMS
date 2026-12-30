@@ -23,11 +23,16 @@ writing our own FMS is the point of the project.
 
 ## Current state
 
-- `src/fms.rs`: flight phases, `enum Phase { Standby, Enroute(Route), Hold(Orbit) }`, and `Fms` with
+- `src/fms.rs`: flight phases, `enum Phase { Standby, Enroute { route, vnav }, Hold { orbit, vnav } }`, and `Fms` with
   `set_plan` (a changed plan returns to Standby), `engage` (pilot selected GUIDED: resume an Enroute route,
   otherwise start direct from the aircraft to waypoint 1; returns an `Engage` enum) and `update`. After the
   last waypoint it holds: a right-hand orbit tangent to the last leg at the last waypoint, radius planned
-  for full tailwind. Phases only move on while in control. 5 tests.
+  for full tailwind, at the altitude of the last waypoint passed. `update` returns an `Output`: lateral
+  `Guidance` plus a `vnav::Target`. Phases only move on while in control. 6 tests.
+- `src/vnav.rs`: altitude target from the waypoint altitudes ahead (meters above home). Climbs at once to
+  the next altitude; descends on a path `h + distance × descent_rate / groundspeed` (3 m/s, groundspeed at
+  least 10 m/s), level until it drops below the current level (top of descent); otherwise holds the last
+  waypoint's altitude. Never below `min_alt_m` (30 m). Mode Climb / Level / Descent (±5 m band). 5 tests.
 - `src/lnav.rs`: guidance along a leg, an `Arc` and an `Orbit` (cross-track, remaining distance, desired course),
   turn geometry (radius, anticipation, `turn_arc` joining two legs), `wrap_360`, and wind: `Velocity`
   (ground velocity or wind, `ground - wind` = air), `groundspeed_on_track`, `max_groundspeed_in_turn`. 19 tests.
@@ -38,16 +43,21 @@ writing our own FMS is the point of the project.
   distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished. Each arc is
   planned for the highest groundspeed of its turn (airspeed + wind if it passes downwind), so it can be held
   at full tailwind. Settings in `Tuning`: lookahead time (5 s × groundspeed, at least 30 m), arc bank (20°),
-  heading gain (`GUIDED_P`, 5000). `resume()` drops a turn in progress. 8 tests.
+  heading gain (`GUIDED_P`, 5000), descent rate and minimum altitude. `resume()` drops a turn in progress.
+  `distances_ahead` gives, per waypoint ahead, the distance to where its altitude is due: where the turn
+  after it starts (fly-by waypoints are never overflown), the last waypoint itself. 9 tests.
 - `src/mission.rs`: downloads ArduPilot's mission (MISSION_REQUEST_LIST / COUNT / REQUEST_INT / ITEM_INT /
   ACK, 1 s timeout, 3 attempts) and picks the route: `NAV_WAYPOINT` items in global frames, without item 0
-  (home on ArduPilot) and without 0,0 positions. Altitudes are ignored until VNAV. 3 tests.
+  (home on ArduPilot) and without 0,0 positions, as `Waypoint { point, alt_m }`. Altitude above home:
+  relative frames as they are, absolute frames minus item 0's altitude, terrain frames `None` (reported). 4 tests.
 - `src/link.rs`: `recv` and `recv_until(deadline)`, which handle the read timeouts.
-- `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 2 tests.
+- `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` (course over ground, bank limit) and `GUIDED_CHANGE_ALTITUDE`
+  (relative frame, rate 0) as `COMMAND_INT`, 3 tests.
 - `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz), `GPS_RAW_INT`
   and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), downloads the mission at startup and on
   every switch into GUIDED, and passes plan, measurements and mode to `Fms`. While GUIDED it sends the FMS's
-  course at 2 Hz. Prints phase changes, refused `COMMAND_ACK`s, track over ground and wind.
+  course and altitude at 2 Hz. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track over
+  ground and wind.
   Arcs are planned at 20° bank while ArduPlane may use 30°.
   `GUIDED_P` is a constant in `TUNING`: change it there if the parameter is changed on the aircraft.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
@@ -61,6 +71,9 @@ writing our own FMS is the point of the project.
   fast as a coordinated 25° bank (~80% of the ideal turn rate) and the FMS assumes the ideal; a real plane
   will differ, so calibrate in flight. Roll-in lag adds to it; starting arcs 1-2 s earlier would help.
   The load-factor limit was not the cause (AIRSPEED_MIN 10, airspeed 22).
+- VNAV tested in SITL (square at 80/120/60/60/100 m, wind 4 m/s): climbs and level-offs on time; the 120→60
+  descent starts at its top of descent and trails the path by ~10 m (ArduPlane's sink limit), 70 m at the turn
+  start, 60 m soon after. No command refused. Lateral within 12-24 m apart from the direct-to leg.
 - Mission tested in SITL: triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and
   resume. Known weakness: if GUIDED is selected while flying away from waypoint 1, the direct leg starts
   behind the U-turn and the plane swings ~250 m off it before joining.
@@ -75,8 +88,8 @@ writing our own FMS is the point of the project.
 2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
 3. Multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`) Done: route, turn arcs,
    route from ArduPilot's mission (drawn in QGroundControl's Plan view; flown in GUIDED, not AUTO), wind.
-4. **In progress:** flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
-   Done: Standby / Enroute / Hold. Next: VNAV from the waypoint altitudes (`GUIDED_CHANGE_ALTITUDE`).
+4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`) Done: Standby / Enroute / Hold,
+   VNAV from the waypoint altitudes (`GUIDED_CHANGE_ALTITUDE`).
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)
 7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
@@ -122,8 +135,10 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 - Generated enums have an `Unknown(..)` variant, so use `.to_raw()` instead of `as u32`.
 - ArduPlane's guided heading controller: `GUIDED_P` = 5000 cd of bank per radian of course error, so
   errors above ~35° already ask for the full 30° bank.
-- `MAV_CMD_GUIDED_CHANGE_ALTITUDE` (43001): param3 = rate in m/s, 0 = maximum; param7 (`z`) = altitude in m.
-  Check which altitude frames ArduPlane accepts.
+- `MAV_CMD_GUIDED_CHANGE_ALTITUDE` (43001), checked in the source: `COMMAND_INT` only, GUIDED only, z = altitude
+  in the command's frame (relative, absolute, terrain all accepted; z 0 and -1 DENIED). param3 "rate", 0 = max.
+  But ArduPlane sets its demand to *current altitude* + rate × dt each update, so a few m/s barely moves the
+  plane (SITL: 0.6 m/s sink with 6 m/s). Send 0 and shape the descent by moving the target. Cleared by mode change.
 - `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
 - These commands may be missing from firmware for boards with little flash. Check `COMMAND_ACK`.
 - Reference: https://ardupilot.org/dev/docs/plane-commands-in-guided-mode.html

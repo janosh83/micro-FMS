@@ -7,9 +7,19 @@
 //!   `atan(a / g)`, capped by `ROLL_LIMIT_DEG`. Values below 0.05 become 0.05 (a 0.3° bank).
 //! - Every command resets the heading controller's integrator, so don't send it too often.
 //! - Any mode change clears the target; it has no timeout otherwise.
+//! - `MAV_CMD_GUIDED_CHANGE_ALTITUDE`: likewise `COMMAND_INT` only, GUIDED only, cleared by a mode
+//!   change. `z` is the altitude in the command's frame (relative, absolute and terrain frames all
+//!   work); 0 and -1 are DENIED. param3 is called a rate in m/s (0 = as fast as possible), but
+//!   ArduPlane places its altitude demand `rate × (time since its last update)` beyond the
+//!   *current* altitude on every update, so a few m/s puts it only centimeters away and the
+//!   aircraft barely moves (seen in SITL: 0.6 m/s sink with 6 m/s). We send 0, which makes the
+//!   demand the target itself, and shape descents by moving the target instead.
 
 use crate::lnav::{GRAVITY, wrap_360};
-use mavlink::dialects::ardupilotmega::{COMMAND_INT_DATA, HeadingType, MavCmd, MavMessage};
+use crate::vnav;
+use mavlink::dialects::ardupilotmega::{
+    COMMAND_INT_DATA, HeadingType, MavCmd, MavFrame, MavMessage,
+};
 
 /// ArduPlane's `custom_mode` for GUIDED.
 pub const PLANE_MODE_GUIDED: u32 = 15;
@@ -32,9 +42,36 @@ pub fn change_course(target_system: u8, course_deg: f64, max_bank_deg: f64) -> M
     })
 }
 
+/// Fly at `target.alt_m` above home, at ArduPlane's own climb and sink limits.
+pub fn change_altitude(target_system: u8, target: vnav::Target) -> MavMessage {
+    MavMessage::COMMAND_INT(COMMAND_INT_DATA {
+        target_system,
+        target_component: 1,
+        command: MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE,
+        frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
+        param3: 0.0, // see the module notes
+        z: target.alt_m as f32,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn altitude_command_fields() {
+        let target = vnav::Target {
+            alt_m: 80.0,
+            mode: vnav::Mode::Descent,
+        };
+        let MavMessage::COMMAND_INT(c) = change_altitude(1, target) else {
+            panic!("expected COMMAND_INT");
+        };
+        assert_eq!(c.command, MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE);
+        assert_eq!(c.frame, MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT);
+        assert_eq!((c.z, c.param3), (80.0, 0.0));
+    }
 
     #[test]
     fn bank_35_is_about_6_9_m_s2() {

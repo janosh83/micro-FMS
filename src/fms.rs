@@ -7,9 +7,11 @@
 //! ```
 //! Engaging means the pilot selected GUIDED. Changing the plan returns to Standby, and the next
 //! engage starts the new plan. While the pilot has control, nothing moves on.
+//! Each phase carries its own VNAV, so altitude is commanded alongside the course.
 
 use crate::lnav::{self, Guidance, Orbit, Point, Velocity};
-use crate::route::{Route, Tuning};
+use crate::route::{Route, Tuning, Waypoint};
+use crate::vnav::{self, Vnav};
 
 /// The aircraft's state, as measured.
 #[derive(Debug, Clone, Copy)]
@@ -19,25 +21,36 @@ pub struct Nav {
     pub ground: Velocity,
     /// The air's velocity, `Velocity::CALM` if unknown.
     pub wind: Velocity,
+    /// Altitude above home in meters.
+    pub alt_m: f64,
+}
+
+/// What to command this cycle.
+#[derive(Debug, Clone, Copy)]
+pub struct Output {
+    pub lateral: Guidance,
+    pub vertical: vnav::Target,
 }
 
 /// An `enum` whose variants carry data, unlike Python's `Enum`: each phase holds exactly what it
 /// needs, and there is no route to misuse while in `Standby`.
+/// The variants with `{ ... }` have named fields, like a small struct each.
 pub enum Phase {
     /// Nothing to fly yet.
     Standby,
     /// Flying the route.
-    Enroute(Route),
-    /// Route complete: circling right-hand, tangent to the last leg at the last waypoint.
-    Hold(Orbit),
+    Enroute { route: Route, vnav: Vnav },
+    /// Route complete: circling right-hand, tangent to the last leg at the last waypoint,
+    /// at the altitude of the last waypoint passed.
+    Hold { orbit: Orbit, vnav: Vnav },
 }
 
 impl Phase {
     pub fn name(&self) -> &'static str {
         match self {
             Phase::Standby => "STANDBY",
-            Phase::Enroute(_) => "ENROUTE",
-            Phase::Hold(_) => "HOLD",
+            Phase::Enroute { .. } => "ENROUTE",
+            Phase::Hold { .. } => "HOLD",
         }
     }
 }
@@ -60,7 +73,7 @@ pub enum Engage {
 
 pub struct Fms {
     phase: Phase,
-    plan: Vec<Point>,
+    plan: Vec<Waypoint>,
     tuning: Tuning,
 }
 
@@ -79,7 +92,7 @@ impl Fms {
 
     /// A plan from the aircraft's mission. If it differs from the current one, the FMS goes back
     /// to `Standby` and starts it at the next engage. Returns whether it changed.
-    pub fn set_plan(&mut self, plan: Vec<Point>) -> bool {
+    pub fn set_plan(&mut self, plan: Vec<Waypoint>) -> bool {
         if plan == self.plan {
             return false;
         }
@@ -91,7 +104,7 @@ impl Fms {
     /// The pilot selected GUIDED. An interrupted route resumes; otherwise the plan starts again
     /// from where the aircraft is.
     pub fn engage(&mut self, nav: Option<Nav>) -> Engage {
-        if let Phase::Enroute(route) = &mut self.phase {
+        if let Phase::Enroute { route, .. } = &mut self.phase {
             route.resume();
             return Engage::Resumed {
                 leg: route.leg_number(),
@@ -103,35 +116,60 @@ impl Fms {
         };
         // `once` + `chain` builds [position, plan...] without changing `plan`, like
         // `[position] + plan` in Python.
-        let waypoints = std::iter::once(nav.position)
-            .chain(self.plan.iter().copied())
+        let points = std::iter::once(nav.position)
+            .chain(self.plan.iter().map(|wp| wp.point))
             .collect();
-        match Route::new(waypoints, self.tuning) {
-            Some(route) => {
-                let legs = route.leg_count();
-                self.phase = Phase::Enroute(route);
-                Engage::Started { legs }
-            }
-            None => Engage::NoWaypoints,
-        }
+        let Some(route) = Route::new(points, self.tuning) else {
+            return Engage::NoWaypoints;
+        };
+        // Same indices as the route's waypoints: the start point has no altitude constraint.
+        let altitudes = std::iter::once(None)
+            .chain(self.plan.iter().map(|wp| wp.alt_m))
+            .collect();
+        let legs = route.leg_count();
+        self.phase = Phase::Enroute {
+            route,
+            vnav: Vnav::new(altitudes, nav.alt_m),
+        };
+        Engage::Started { legs }
     }
 
-    /// Guidance for this cycle, `None` if there is nothing to fly. Moves through the route and
-    /// into `Hold` only while `in_control`; otherwise it shows what it would command.
-    pub fn update(&mut self, nav: Nav, in_control: bool) -> Option<Guidance> {
+    /// What to command this cycle, `None` if there is nothing to fly. Moves through the route
+    /// and into `Hold` only while `in_control`; otherwise it shows what it would command.
+    pub fn update(&mut self, nav: Nav, in_control: bool) -> Option<Output> {
+        let tuning = self.tuning;
+        let groundspeed = nav.ground.speed_mps();
         match &mut self.phase {
             Phase::Standby => None,
-            Phase::Hold(orbit) => Some(guide_orbit(*orbit, nav, &self.tuning)),
-            Phase::Enroute(route) if !in_control => route.preview(nav.position, nav.ground),
-            Phase::Enroute(route) => {
-                if let Some(g) = route.update(nav.position, nav.ground, nav.wind) {
-                    return Some(g);
+            Phase::Hold { orbit, vnav } => Some(Output {
+                lateral: guide_orbit(*orbit, nav, &tuning),
+                vertical: vnav.update(&[], nav.alt_m, groundspeed, &tuning),
+            }),
+            Phase::Enroute { route, vnav } => {
+                let lateral = if in_control {
+                    route.update(nav.position, nav.ground, nav.wind)
+                } else {
+                    route.preview(nav.position, nav.ground)
+                };
+                if let Some(lateral) = lateral {
+                    let ahead = route.distances_ahead(nav.position, nav.ground, nav.wind);
+                    let vertical = vnav.update(&ahead, nav.alt_m, groundspeed, &tuning);
+                    return Some(Output { lateral, vertical });
                 }
-                let orbit = hold_after(route.last_leg(), nav, &self.tuning);
-                // `route` is not used after this, so the borrow of `self.phase` has ended and
-                // the phase can be replaced.
-                self.phase = Phase::Hold(orbit);
-                Some(guide_orbit(orbit, nav, &self.tuning))
+                if !in_control {
+                    return None;
+                }
+                // Last waypoint passed: move on to Hold, taking the VNAV along. `mem::replace`
+                // takes the old phase out by value (leaving Standby for a moment), so its parts
+                // can be moved into the new phase rather than copied.
+                let orbit = hold_after(route.last_leg(), nav, &tuning);
+                let Phase::Enroute { vnav, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Standby)
+                else {
+                    unreachable!("we are in the Enroute arm");
+                };
+                self.phase = Phase::Hold { orbit, vnav };
+                self.update(nav, in_control)
             }
         }
     }
@@ -163,6 +201,8 @@ mod tests {
         lookahead_s: 5.0,
         turn_bank_deg: 30.0,
         heading_gain: 5000.0,
+        descent_rate_mps: 3.0,
+        min_alt_m: 30.0,
     };
 
     fn at(lat: f64, lon: f64) -> Nav {
@@ -170,14 +210,18 @@ mod tests {
             position: Point { lat, lon },
             ground: Velocity::towards(0.0, 15.0), // north
             wind: Velocity::CALM,
+            alt_m: 50.0,
         }
     }
 
-    /// One waypoint 1113 m north of the start point.
-    fn north_plan() -> Vec<Point> {
-        vec![Point {
-            lat: 49.01,
-            lon: 16.0,
+    /// One waypoint 1113 m north of the start point, at 80 m.
+    fn north_plan() -> Vec<Waypoint> {
+        vec![Waypoint {
+            point: Point {
+                lat: 49.01,
+                lon: 16.0,
+            },
+            alt_m: Some(80.0),
         }]
     }
 
@@ -210,7 +254,7 @@ mod tests {
         fms.set_plan(north_plan());
         fms.engage(Some(at(49.0, 16.0)));
         assert!(!fms.set_plan(north_plan()));
-        assert!(matches!(fms.phase(), Phase::Enroute(_)));
+        assert!(matches!(fms.phase(), Phase::Enroute { .. }));
         assert!(fms.set_plan(vec![]));
         assert!(matches!(fms.phase(), Phase::Standby));
     }
@@ -221,18 +265,20 @@ mod tests {
         fms.set_plan(north_plan());
         fms.engage(Some(at(49.0, 16.0)));
         assert!(fms.update(at(49.005, 16.0), true).is_some());
-        assert!(matches!(fms.phase(), Phase::Enroute(_)));
+        assert!(matches!(fms.phase(), Phase::Enroute { .. }));
 
         // Just past the waypoint, heading north: the hold is a right turn, so steer east of north.
-        let g = fms.update(at(49.0101, 16.0), true).unwrap();
-        let Phase::Hold(orbit) = fms.phase() else {
+        let out = fms.update(at(49.0101, 16.0), true).unwrap();
+        let g = out.lateral;
+        assert_eq!(out.vertical.alt_m, 80.0); // holds at the last waypoint's altitude
+        let Phase::Hold { orbit, .. } = fms.phase() else {
             panic!("expected Hold");
         };
         assert!(orbit.clockwise);
         assert!(g.course_deg > 0.0 && g.course_deg < 90.0);
         // It stays there.
         assert!(fms.update(at(49.0101, 16.0), true).is_some());
-        assert!(matches!(fms.phase(), Phase::Hold(_)));
+        assert!(matches!(fms.phase(), Phase::Hold { .. }));
 
         assert_eq!(
             fms.engage(Some(at(49.0101, 16.0))),
@@ -241,11 +287,21 @@ mod tests {
     }
 
     #[test]
+    fn enroute_climbs_to_waypoint_altitude() {
+        let mut fms = Fms::new(TUNING);
+        fms.set_plan(north_plan());
+        fms.engage(Some(at(49.0, 16.0)));
+        let out = fms.update(at(49.002, 16.0), true).unwrap();
+        assert_eq!(out.vertical.mode, vnav::Mode::Climb);
+        assert_eq!(out.vertical.alt_m, 80.0);
+    }
+
+    #[test]
     fn watching_does_not_move_on() {
         let mut fms = Fms::new(TUNING);
         fms.set_plan(north_plan());
         fms.engage(Some(at(49.0, 16.0)));
         fms.update(at(49.0101, 16.0), false);
-        assert!(matches!(fms.phase(), Phase::Enroute(_)));
+        assert!(matches!(fms.phase(), Phase::Enroute { .. }));
     }
 }

@@ -8,6 +8,7 @@
 
 use crate::link::{self, Result};
 use crate::lnav::Point;
+use crate::route::Waypoint;
 use mavlink::dialects::ardupilotmega::{
     MISSION_ACK_DATA, MISSION_ITEM_INT_DATA, MISSION_REQUEST_INT_DATA, MISSION_REQUEST_LIST_DATA,
     MavCmd, MavFrame, MavMessage, MavMissionResult,
@@ -21,9 +22,11 @@ const ATTEMPTS: u32 = 3;
 /// The route part of a mission: waypoints in order, plus what was left out and why.
 #[derive(Debug, PartialEq)]
 pub struct Plan {
-    pub waypoints: Vec<Point>,
+    pub waypoints: Vec<Waypoint>,
     /// (sequence number, command) of items that are not route waypoints.
     pub skipped: Vec<(u16, MavCmd)>,
+    /// Sequence numbers of waypoints whose altitude could not be used (terrain frames).
+    pub no_altitude: Vec<u16>,
 }
 
 /// Downloads the whole mission from the aircraft.
@@ -94,8 +97,14 @@ pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
     let mut plan = Plan {
         waypoints: Vec::new(),
         skipped: Vec::new(),
+        no_altitude: Vec::new(),
     };
-    // On ArduPilot item 0 is always the home position, not part of the route.
+    // On ArduPilot item 0 is always the home position, not part of the route. Its altitude is
+    // above sea level, which turns other absolute altitudes into heights above home.
+    let home_amsl_m = items
+        .iter()
+        .find(|item| item.seq == 0)
+        .map(|home| f64::from(home.z));
     for item in items.iter().filter(|item| item.seq != 0) {
         // The `_INT` frames are deprecated synonyms, but QGroundControl still sends them (frame 6).
         #[allow(deprecated)]
@@ -111,15 +120,36 @@ pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
         // 0,0 means "where the aircraft is" to ArduPilot, which is no fixed point for a route.
         let has_position = item.x != 0 || item.y != 0;
         if item.command == MavCmd::MAV_CMD_NAV_WAYPOINT && global && has_position {
-            plan.waypoints.push(Point {
-                lat: f64::from(item.x) / 1e7,
-                lon: f64::from(item.y) / 1e7,
+            let alt_m = altitude_above_home(item, home_amsl_m);
+            if alt_m.is_none() {
+                plan.no_altitude.push(item.seq);
+            }
+            plan.waypoints.push(Waypoint {
+                point: Point {
+                    lat: f64::from(item.x) / 1e7,
+                    lon: f64::from(item.y) / 1e7,
+                },
+                alt_m,
             });
         } else {
             plan.skipped.push((item.seq, item.command));
         }
     }
     plan
+}
+
+/// The item's altitude in meters above home, `None` if that cannot be known here: above-terrain
+/// altitudes need terrain data the FMS does not have.
+fn altitude_above_home(item: &MISSION_ITEM_INT_DATA, home_amsl_m: Option<f64>) -> Option<f64> {
+    let z = f64::from(item.z);
+    #[allow(deprecated)]
+    match item.frame {
+        MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT | MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT_INT => {
+            Some(z)
+        }
+        MavFrame::MAV_FRAME_GLOBAL | MavFrame::MAV_FRAME_GLOBAL_INT => home_amsl_m.map(|h| z - h),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -150,8 +180,9 @@ mod tests {
         ];
         let p = plan(&items);
         assert_eq!(p.waypoints.len(), 2);
-        assert!((p.waypoints[0].lat + 35.35).abs() < 1e-6);
-        assert!((p.waypoints[1].lon - 149.17).abs() < 1e-6);
+        assert!((p.waypoints[0].point.lat + 35.35).abs() < 1e-6);
+        assert!((p.waypoints[1].point.lon - 149.17).abs() < 1e-6);
+        assert_eq!(p.waypoints[0].alt_m, Some(100.0));
         assert_eq!(
             p.skipped,
             vec![
@@ -166,6 +197,28 @@ mod tests {
         let p = plan(&[item(1, MavCmd::MAV_CMD_NAV_WAYPOINT, 0.0, 0.0)]);
         assert!(p.waypoints.is_empty());
         assert_eq!(p.skipped.len(), 1);
+    }
+
+    #[test]
+    fn absolute_altitudes_become_heights_above_home() {
+        let home = MISSION_ITEM_INT_DATA {
+            frame: MavFrame::MAV_FRAME_GLOBAL,
+            z: 265.0,
+            ..item(0, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.08, 16.35)
+        };
+        let absolute = MISSION_ITEM_INT_DATA {
+            frame: MavFrame::MAV_FRAME_GLOBAL,
+            z: 345.0,
+            ..item(1, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.09, 16.35)
+        };
+        let terrain = MISSION_ITEM_INT_DATA {
+            frame: MavFrame::MAV_FRAME_GLOBAL_TERRAIN_ALT,
+            ..item(2, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.10, 16.35)
+        };
+        let p = plan(&[home, absolute, terrain]);
+        assert_eq!(p.waypoints[0].alt_m, Some(80.0));
+        assert_eq!(p.waypoints[1].alt_m, None);
+        assert_eq!(p.no_altitude, vec![2]);
     }
 
     #[test]

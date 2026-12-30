@@ -1,6 +1,7 @@
 //! FMS, step 4: flies the waypoints of ArduPilot's stored mission as a route, with arcs at the
-//! corners, then holds at the last waypoint. Sends course targets, only while the pilot has
-//! selected GUIDED. This file does the MAVLink side; the decisions are in `fms.rs`.
+//! corners and the waypoint altitudes (VNAV), then holds at the last waypoint. Sends course and
+//! altitude targets, only while the pilot has selected GUIDED. This file does the MAVLink side;
+//! the decisions are in `fms.rs`.
 
 mod fms;
 mod guided;
@@ -8,6 +9,7 @@ mod link;
 mod lnav;
 mod mission;
 mod route;
+mod vnav;
 
 use fms::{Engage, Fms, Nav, Phase};
 use link::{Result, recv};
@@ -17,7 +19,7 @@ use mavlink::dialects::ardupilotmega::{
     MavResult, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
-use route::Tuning;
+use route::{Tuning, Waypoint};
 use std::time::{Duration, Instant};
 
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
@@ -30,6 +32,8 @@ const TUNING: Tuning = Tuning {
     turn_bank_deg: 20.0,
     // ArduPlane's default GUIDED_P. Change it here if the parameter is changed on the aircraft.
     heading_gain: 5000.0,
+    descent_rate_mps: 3.0,
+    min_alt_m: 30.0,
 };
 
 /// Asks ArduPilot to send message `id` every `interval_us` microseconds.
@@ -58,13 +62,25 @@ fn load_plan(
     connection: &impl MavConnection<MavMessage>,
     me: &MavHeader,
     target_system: u8,
-) -> Option<Vec<Point>> {
+) -> Option<Vec<Waypoint>> {
     match mission::download(connection, me, target_system) {
         Ok(items) => {
             let plan = mission::plan(&items);
-            println!("Mission: {} route waypoints", plan.waypoints.len());
+            let altitudes: Vec<String> = plan
+                .waypoints
+                .iter()
+                .map(|wp| wp.alt_m.map_or("-".to_string(), |a| format!("{a:.0}")))
+                .collect();
+            println!(
+                "Mission: {} route waypoints, altitudes above home: {} m",
+                plan.waypoints.len(),
+                altitudes.join(", ")
+            );
             for (seq, command) in &plan.skipped {
                 println!("  item {seq} skipped: {command:?}");
+            }
+            for seq in &plan.no_altitude {
+                println!("  item {seq}: altitude above terrain is not supported, ignored");
             }
             Some(plan.waypoints)
         }
@@ -78,7 +94,7 @@ fn load_plan(
 /// The phase and where in it, for the status line.
 fn phase_label(phase: &Phase) -> String {
     match phase {
-        Phase::Enroute(r) => format!(
+        Phase::Enroute { route: r, .. } => format!(
             "{} {} {}/{}",
             phase.name(),
             if r.is_turning() { "turn" } else { "leg " },
@@ -177,10 +193,13 @@ fn main() -> Result<()> {
                 }
             }
             MavMessage::COMMAND_ACK(ack)
-                if ack.command == MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING =>
+                if matches!(
+                    ack.command,
+                    MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING | MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE
+                ) =>
             {
                 if ack.result != MavResult::MAV_RESULT_ACCEPTED {
-                    println!("Heading command refused: {:?}", ack.result);
+                    println!("{:?} refused: {:?}", ack.command, ack.result);
                 }
             }
             MavMessage::WIND(w) => {
@@ -211,6 +230,7 @@ fn main() -> Result<()> {
                     position: here,
                     ground,
                     wind,
+                    alt_m: f64::from(p.relative_alt) / 1000.0, // mm
                 };
                 nav = Some(now);
 
@@ -231,31 +251,37 @@ fn main() -> Result<()> {
                 );
 
                 // The phases only move on while the FMS is in control.
-                let guidance = fms.update(now, guided);
+                let output = fms.update(now, guided);
                 if fms.phase().name() != phase_name {
                     phase_name = fms.phase().name();
                     match fms.phase() {
-                        Phase::Hold(_) => println!("Route complete: holding at the last waypoint"),
+                        Phase::Hold { .. } => {
+                            println!("Route complete: holding at the last waypoint")
+                        }
                         other => println!("Phase: {}", other.name()),
                     }
                 }
                 let label = phase_label(fms.phase());
-                let Some(g) = guidance else {
+                let Some(out) = output else {
                     println!("    {label} | {status}");
                     continue;
                 };
+                let (g, v) = (out.lateral, out.vertical);
                 if guided {
                     connection.send(
                         &me,
                         &guided::change_course(target_system, g.course_deg, MAX_BANK_DEG),
                     )?;
+                    connection.send(&me, &guided::change_altitude(target_system, v))?;
                 }
                 println!(
-                    "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {status}",
+                    "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m | {status}",
                     if guided { "CMD" } else { "   " },
                     g.cross_track_m,
                     g.remaining_m,
                     g.course_deg,
+                    format!("{:?}", v.mode).to_uppercase(),
+                    v.alt_m,
                 );
             }
             _ => {}

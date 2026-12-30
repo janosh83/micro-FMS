@@ -3,6 +3,13 @@
 
 use crate::lnav::{self, Arc, Guidance, Leg, Point, Velocity};
 
+/// A waypoint of the plan: where, and optionally at what altitude (meters above home).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waypoint {
+    pub point: Point,
+    pub alt_m: Option<f64>,
+}
+
 /// Settings for flying a route.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
@@ -15,6 +22,10 @@ pub struct Tuning {
     /// The autopilot's heading controller gain, centidegrees of bank per radian of course error
     /// (ArduPlane's `GUIDED_P`). Used to lead the course on an arc.
     pub heading_gain: f64,
+    /// VNAV descends along a path this steep, in m/s at the current groundspeed.
+    pub descent_rate_mps: f64,
+    /// VNAV never commands lower than this, in meters above home, whatever the plan says.
+    pub min_alt_m: f64,
 }
 
 /// Floor for the lookahead distance, so a slow aircraft does not steer back to track too hard.
@@ -56,6 +67,47 @@ impl Route {
 
     pub fn leg_count(&self) -> usize {
         self.waypoints.len() - 1
+    }
+
+    /// For each waypoint not yet reached, (waypoint index, meters along the route from the
+    /// aircraft to where its altitude should be reached). That is where the turn after it
+    /// starts, since a fly-by waypoint is never overflown; for the last waypoint, the waypoint
+    /// itself. Measured along the legs, so a turn in progress is not exact. Empty once finished.
+    pub fn distances_ahead(
+        &self,
+        aircraft: Point,
+        ground: Velocity,
+        wind: Velocity,
+    ) -> Vec<(usize, f64)> {
+        let mut ahead = Vec::new();
+        let Some(leg) = self.leg(self.active) else {
+            return ahead;
+        };
+        // Distance to each waypoint itself; the lookahead does not change it, so any will do.
+        let mut to_waypoint = leg.guide(aircraft, 1.0).remaining_m.max(0.0);
+        for i in self.active..self.leg_count() {
+            if i > self.active {
+                to_waypoint += self.leg(i).map_or(0.0, |l| l.length_m());
+            }
+            let turn_start = self.turn_after(i, ground, wind).map_or(0.0, |(_, d)| d);
+            ahead.push((i + 1, (to_waypoint - turn_start).max(0.0)));
+        }
+        ahead
+    }
+
+    /// The arc from leg `i` onto leg `i + 1`, and how far before their shared waypoint it
+    /// starts; `None` for the last leg. Planned for the highest groundspeed of the turn.
+    fn turn_after(&self, i: usize, ground: Velocity, wind: Velocity) -> Option<(Arc, f64)> {
+        let (leg, next) = (self.leg(i)?, self.leg(i + 1)?);
+        let airspeed_mps = (ground - wind).speed_mps();
+        let change = lnav::course_change_deg(leg.track_deg(), next.track_deg());
+        let speed_mps = lnav::max_groundspeed_in_turn(leg.track_deg(), change, airspeed_mps, wind);
+        Some(lnav::turn_arc(
+            leg,
+            next,
+            speed_mps,
+            self.tuning.turn_bank_deg,
+        ))
     }
 
     /// The final leg, ending at the last waypoint.
@@ -127,14 +179,8 @@ impl Route {
 
         let leg = self.leg(self.active)?;
         let g = leg.guide(aircraft, lookahead_m);
-        match self.leg(self.active + 1) {
-            Some(next) => {
-                let airspeed_mps = (ground - wind).speed_mps();
-                let change = lnav::course_change_deg(leg.track_deg(), next.track_deg());
-                let speed_mps =
-                    lnav::max_groundspeed_in_turn(leg.track_deg(), change, airspeed_mps, wind);
-                let (arc, start_at_m) =
-                    lnav::turn_arc(leg, next, speed_mps, self.tuning.turn_bank_deg);
+        match self.turn_after(self.active, ground, wind) {
+            Some((arc, start_at_m)) => {
                 if g.remaining_m > start_at_m {
                     return Some(g);
                 }
@@ -181,6 +227,8 @@ mod tests {
         lookahead_s: 5.0,
         turn_bank_deg: 35.0,
         heading_gain: 5000.0,
+        descent_rate_mps: 3.0,
+        min_alt_m: 30.0,
     };
 
     /// Flying north at 15 m/s over the ground.
@@ -270,6 +318,19 @@ mod tests {
         r.resume();
         assert!(!r.is_turning());
         assert_eq!(r.leg_number(), 2);
+    }
+
+    #[test]
+    fn distances_ahead_end_where_turns_start() {
+        let r = north_then_east();
+        let ahead = r.distances_ahead(before_corner(100.0), NORTH_15, Velocity::CALM);
+        assert_eq!(ahead.len(), 2);
+        // Waypoint 1 is a 90° fly-by corner: its turn starts one radius (32.8 m) before it.
+        assert_eq!(ahead[0].0, 1);
+        assert!((ahead[0].1 - (100.0 - 32.8)).abs() < 0.1);
+        // The last waypoint itself: 100 m plus the eastbound leg, 0.01° of longitude at 49° N.
+        assert_eq!(ahead[1].0, 2);
+        assert!((ahead[1].1 - 100.0 - 730.3).abs() < 0.5);
     }
 
     #[test]

@@ -204,6 +204,11 @@ impl Leg {
         e.atan2(n).to_degrees().rem_euclid(360.0)
     }
 
+    pub fn length_m(&self) -> f64 {
+        let (e, n) = offset_m(self.from, self.to);
+        e.hypot(n)
+    }
+
     /// `lookahead_m` sets how hard we turn back to the track: smaller = more aggressive.
     pub fn guide(&self, aircraft: Point, lookahead_m: f64) -> Guidance {
         let (leg_e, leg_n) = offset_m(self.from, self.to);
