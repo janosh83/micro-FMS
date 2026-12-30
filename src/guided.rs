@@ -8,9 +8,8 @@
 //! - Every command resets the heading controller's integrator, so don't send it too often.
 //! - Any mode change clears the target; it has no timeout otherwise.
 
+use crate::lnav::GRAVITY;
 use mavlink::dialects::ardupilotmega::{COMMAND_INT_DATA, HeadingType, MavCmd, MavMessage};
-
-const GRAVITY: f64 = 9.80665;
 
 /// ArduPlane's `custom_mode` for GUIDED.
 pub const PLANE_MODE_GUIDED: u32 = 15;

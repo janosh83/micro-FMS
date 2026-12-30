@@ -23,22 +23,31 @@ writing our own FMS is the point of the project.
 
 ## Current state
 
-- `src/lnav.rs`: guidance along one leg (cross-track error, remaining distance, desired course), 3 tests.
+- `src/lnav.rs`: guidance along one leg (cross-track error, remaining distance, desired course) and turn
+  geometry (radius, course change, anticipation distance), 7 tests.
+- `src/route.rs`: `Route` of waypoints with the active leg; switches legs at the turn anticipation distance,
+  `None` when finished. Lookahead is time based (5 s × groundspeed, at least 30 m). 5 tests.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 3 tests.
-- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` at 10 Hz, tracks the mode
-  from the heartbeat and, only while GUIDED, sends LNAV's course at 2 Hz. Prints refused `COMMAND_ACK`s.
-  The single leg is hardcoded near the SITL airfield; past its end the plane keeps flying the leg's course.
-- Tested in SITL: from 50 m off track it captures with one ~27 m overshoot, then holds within 1.5 m.
+- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz) and `GPS_RAW_INT`
+  (1 Hz), tracks the mode and, only while GUIDED, advances the route and sends its course at 2 Hz. Outside
+  GUIDED it only previews the active leg. Prints refused `COMMAND_ACK`s. The route is a hardcoded 600 m
+  square circuit at the SITL airfield; after it, the plane keeps the last course.
+- Tested in SITL (plane flies ~23.5 m/s, turn radius ~97 m at 30°): all 4 legs flown, but each 90° corner
+  overshoots 30-50 m outward. Cause: after the leg switch the aircraft is ~R off the new track by design,
+  and the lookahead law treats that as error, commanding a ~54° intercept instead of the new track.
+  Fix planned: steer along the turn arc (constant distance from the turn centre) until it meets the next leg.
 - `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
-- Positions with lat/lon both 0 (no GPS fix yet) are skipped. Checking `GPS_RAW_INT.fix_type >= 3` would be stricter.
+- Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near, not exactly, 0,0.
 
 ## Roadmap
 
 1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
 2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
-3. **Next:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
+3. **In progress:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
+   Done: route and leg switching. Next: fly the turn arc; then download the route from ArduPilot's
+   mission (drawn in QGroundControl's Plan view), with the FMS flying it in GUIDED, not AUTO.
 4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)
@@ -79,6 +88,8 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
   minimum 0.05. Each command resets the heading integrator, so send at ~2 Hz, not 10. Any mode change
   clears the target.
 - Generated enums have an `Unknown(..)` variant, so use `.to_raw()` instead of `as u32`.
+- ArduPlane's guided heading controller: `GUIDED_P` = 5000 cd of bank per radian of course error, so
+  errors above ~35° already ask for the full 30° bank.
 - `MAV_CMD_GUIDED_CHANGE_ALTITUDE` (43001): param3 = rate in m/s, 0 = maximum; param7 (`z`) = altitude in m.
   Check which altitude frames ArduPlane accepts.
 - `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
@@ -120,3 +131,6 @@ cargo run -- serial:/dev/serial0:921600        # on the real Pi; match the board
 ```
 
 `cargo run` without an argument listens on `udpin:0.0.0.0:14550`.
+
+`docker compose up` does not recompile: after a code change run `docker compose run --rm build` first,
+or the simulated Pi runs the old binary.

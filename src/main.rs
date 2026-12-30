@@ -1,34 +1,47 @@
-//! FMS, step 2: follows one leg by sending course targets, but only while the pilot has selected GUIDED.
+//! FMS, step 3: flies a route of several legs by sending course targets, only while the pilot
+//! has selected GUIDED.
 
 mod guided;
 mod lnav;
+mod route;
 
-use lnav::{Leg, Point};
+use lnav::Point;
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, MavCmd, MavMessage, MavResult,
+    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType, MavCmd, MavMessage,
+    MavResult,
 };
 use mavlink::error::MessageReadError;
 use mavlink::{MavConnection, MavHeader, MessageData};
+use route::Route;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
-const LOOKAHEAD_M: f64 = 50.0;
+/// Seconds of flight ahead used to steer back to track. Shorter overshoots, longer is sluggish.
+const LOOKAHEAD_S: f64 = 5.0;
 const MAX_BANK_DEG: f64 = 30.0;
 
-// One kilometer north from the default SITL airfield.
-const LEG: Leg = Leg {
-    from: Point {
+/// A 600 m square circuit flown clockwise from the default SITL airfield: north, east, south, west.
+fn circuit() -> Vec<Point> {
+    let home = Point {
         lat: -35.363262,
         lon: 149.165237,
-    },
-    to: Point {
-        lat: -35.354262,
-        lon: 149.165237,
-    },
-};
+    };
+    let north = Point {
+        lat: -35.357872,
+        ..home
+    };
+    let east = 149.171846;
+    vec![
+        home,
+        north,
+        Point { lon: east, ..north },
+        Point { lon: east, ..home },
+        home,
+    ]
+}
 
 /// Waits for the next message. The connection gives up after a short read timeout
 /// (100 ms on TCP, 1 ms on serial) and reports it as an error; that only means
@@ -42,6 +55,26 @@ fn recv(connection: &impl MavConnection<MavMessage>) -> Result<(MavHeader, MavMe
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Asks ArduPilot to send message `id` every `interval_us` microseconds.
+fn request_interval(
+    connection: &impl MavConnection<MavMessage>,
+    me: &MavHeader,
+    target_system: u8,
+    id: u32,
+    interval_us: u32,
+) -> Result<()> {
+    let request = MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+        target_system,
+        target_component: 1,
+        command: MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL,
+        param1: id as f32,
+        param2: interval_us as f32,
+        ..Default::default()
+    });
+    connection.send(me, &request)?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -62,25 +95,34 @@ fn main() -> Result<()> {
     };
     println!("Aircraft found, system_id = {aircraft_id}");
 
-    // Ask for position 10 times per second. The companion computer uses its own component ID, 191.
+    // The companion computer uses the aircraft's system ID and its own component ID, 191.
     let me = MavHeader {
         system_id: aircraft_id,
         component_id: 191,
         sequence: 0,
     };
-    let request = MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
-        target_system: u8::try_from(aircraft_id)?,
-        target_component: 1,
-        command: MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL,
-        param1: GLOBAL_POSITION_INT_DATA::ID as f32,
-        param2: 100_000.0, // microseconds
-        ..Default::default()
-    });
-    connection.send(&me, &request)?;
-
     let target_system = u8::try_from(aircraft_id)?;
+    request_interval(
+        &connection,
+        &me,
+        target_system,
+        GLOBAL_POSITION_INT_DATA::ID,
+        100_000,
+    )?;
+    request_interval(
+        &connection,
+        &me,
+        target_system,
+        GPS_RAW_INT_DATA::ID,
+        1_000_000,
+    )?;
+
     let mut guided = false;
+    let mut gps_fix = false;
     let mut last_sent: Option<Instant> = None;
+    let mut route =
+        Route::new(circuit(), LOOKAHEAD_S, MAX_BANK_DEG).ok_or("route needs 2 waypoints")?;
+    let mut finished = false;
 
     loop {
         let (header, message) = recv(&connection)?;
@@ -110,9 +152,16 @@ fn main() -> Result<()> {
                     println!("Heading command refused: {:?}", ack.result);
                 }
             }
+            MavMessage::GPS_RAW_INT(gps) => {
+                let now_fix = gps.fix_type.to_raw() >= GpsFixType::GPS_FIX_TYPE_3D_FIX.to_raw();
+                if now_fix != gps_fix {
+                    gps_fix = now_fix;
+                    println!("GPS: {:?}", gps.fix_type);
+                }
+            }
             MavMessage::GLOBAL_POSITION_INT(p) => {
-                // Before a GPS fix ArduPilot reports 0,0.
-                if p.lat == 0 && p.lon == 0 {
+                // Before a 3D fix the position is meaningless (near 0,0).
+                if !gps_fix {
                     continue;
                 }
                 // Twice a second is plenty: each command also resets ArduPlane's heading integrator.
@@ -125,7 +174,22 @@ fn main() -> Result<()> {
                     lat: f64::from(p.lat) / 1e7,
                     lon: f64::from(p.lon) / 1e7,
                 };
-                let g = LEG.guide(position, LOOKAHEAD_M);
+                let groundspeed = f64::from(p.vx).hypot(f64::from(p.vy)) / 100.0; // cm/s
+                // The route only moves on while the FMS is in control.
+                let guidance = if guided {
+                    route.update(position, groundspeed)
+                } else {
+                    route.preview(position, groundspeed)
+                };
+                let Some(g) = guidance else {
+                    if !finished {
+                        finished = true;
+                        println!(
+                            "Route complete. ArduPlane keeps the last course: switch to LOITER or RTL."
+                        );
+                    }
+                    continue;
+                };
                 if guided {
                     connection.send(
                         &me,
@@ -133,9 +197,12 @@ fn main() -> Result<()> {
                     )?;
                 }
                 println!(
-                    "{} alt {:5.1} m | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}°",
+                    "{} leg {}/{} | alt {:5.1} m | gs {:4.1} m/s | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}°",
                     if guided { "CMD" } else { "   " },
+                    route.leg_number(),
+                    route.leg_count(),
                     f64::from(p.relative_alt) / 1000.0,
+                    groundspeed,
                     g.cross_track_m,
                     g.remaining_m,
                     g.course_deg,
