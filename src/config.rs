@@ -105,13 +105,25 @@ impl Settings {
         check("max_bank_deg", self.max_bank_deg, 5.0, 60.0);
         check("tuning.lookahead_s", t.lookahead_s, 1.0, 30.0);
         check("tuning.turn_bank_deg", t.turn_bank_deg, 5.0, 60.0);
+        check(
+            "tuning.sharp_turn_bank_deg",
+            t.sharp_turn_bank_deg,
+            5.0,
+            60.0,
+        );
         check("tuning.heading_gain", t.heading_gain, 100.0, 50000.0);
         check("tuning.descent_rate_mps", t.descent_rate_mps, 0.5, 10.0);
         check("tuning.min_alt_m", t.min_alt_m, 0.0, 500.0);
-        if t.turn_bank_deg >= self.max_bank_deg {
+        if t.sharp_turn_bank_deg >= self.max_bank_deg {
             problems.push(format!(
-                "tuning.turn_bank_deg ({}) must be below max_bank_deg ({}), leaving bank to correct with",
-                t.turn_bank_deg, self.max_bank_deg
+                "tuning.sharp_turn_bank_deg ({}) must be below max_bank_deg ({}), leaving bank to correct with",
+                t.sharp_turn_bank_deg, self.max_bank_deg
+            ));
+        }
+        if t.turn_bank_deg > t.sharp_turn_bank_deg {
+            problems.push(format!(
+                "tuning.turn_bank_deg ({}) must not be above tuning.sharp_turn_bank_deg ({})",
+                t.turn_bank_deg, t.sharp_turn_bank_deg
             ));
         }
         problems
@@ -170,7 +182,7 @@ mod tests {
         let Error::Invalid(problems) = e else {
             panic!("expected Invalid, got {e}");
         };
-        // lookahead NaN, and the default 20° turn bank is not below a 20° limit.
+        // lookahead NaN, and the default 25° sharp turn bank is not below a 20° limit.
         assert_eq!(problems.len(), 2, "{problems:?}");
     }
 

@@ -186,14 +186,22 @@ pub fn lead_for_bank_deg(bank_deg: f64, gain_cd_per_rad: f64) -> f64 {
 
 /// The circle that joins leg `a` onto leg `b` at their shared waypoint, flown at `speed_mps`
 /// and `bank_deg`. It starts `turn_anticipation_m` before the waypoint, tangent to `a`.
-/// Also returns that distance. For course changes above 120° the anticipation is capped, so the
-/// arc ends parallel to `b` but beside it, and normal leg guidance closes the gap.
-pub fn turn_arc(a: Leg, b: Leg, speed_mps: f64, bank_deg: f64) -> (Arc, f64) {
+/// Also returns that distance.
+///
+/// Above 120° of course change the anticipation is capped, as starting earlier would be absurd
+/// near a U-turn. To still end on `b`, the arc is then tightened to `anticipation / tan(Δ/2)`,
+/// up to `sharp_bank_deg`. Beyond that it ends parallel to `b` but beside it, by
+/// `(R·tan(Δ/2) - anticipation)·sin Δ`, and normal leg guidance closes the gap.
+pub fn turn_arc(a: Leg, b: Leg, speed_mps: f64, bank_deg: f64, sharp_bank_deg: f64) -> (Arc, f64) {
     let (t1, t2) = (a.track_deg(), b.track_deg());
     let change = course_change_deg(t1, t2);
     let dir = change.signum();
-    let radius_m = turn_radius_m(speed_mps, bank_deg);
     let anticipation_m = turn_anticipation_m(speed_mps, bank_deg, change);
+    // Below the cap this is the planned radius; above it, smaller, but not below the sharp limit.
+    let tangent_radius_m = anticipation_m / (change.abs() / 2.0).to_radians().tan();
+    let radius_m = tangent_radius_m
+        .min(turn_radius_m(speed_mps, bank_deg))
+        .max(turn_radius_m(speed_mps, sharp_bank_deg.max(bank_deg)));
 
     let start = destination(a.to, t1 + 180.0, anticipation_m);
     let center = destination(start, t1 + 90.0 * dir, radius_m);
@@ -516,7 +524,7 @@ mod tests {
     #[test]
     fn right_turn_arc_is_tangent_to_both_legs() {
         // 15 m/s, 35°: R ≈ 32.8 m, the centre is R east and R south of the corner.
-        let (arc, d) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0);
+        let (arc, d) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0, 35.0);
         let (e, n) = offset_m(NORTHBOUND.to, arc.center);
         assert!((d - arc.radius_m).abs() < 1e-6);
         assert!((e - arc.radius_m).abs() < 0.01 && (n + arc.radius_m).abs() < 0.01);
@@ -526,7 +534,7 @@ mod tests {
 
     #[test]
     fn on_the_arc_steers_ahead_of_the_tangent() {
-        let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0);
+        let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0, 35.0);
         // Halfway round: north-west of the centre, tangent 45°.
         let halfway = destination(arc.center, -45.0, arc.radius_m);
         let g = arc.guide(halfway, 75.0, 20.0);
@@ -538,7 +546,7 @@ mod tests {
 
     #[test]
     fn outside_the_arc_steers_in() {
-        let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0);
+        let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0, 35.0);
         let on = arc.guide(destination(arc.center, -45.0, arc.radius_m), 75.0, 20.0);
         let outside = arc.guide(
             destination(arc.center, -45.0, arc.radius_m + 20.0),
@@ -547,6 +555,53 @@ mod tests {
         );
         assert!(outside.cross_track_m < 0.0); // left of a right turn
         assert!(outside.course_deg > on.course_deg);
+    }
+
+    /// Leg from the end of NORTHBOUND, turning `change_deg` from north.
+    fn after_northbound(change_deg: f64) -> Leg {
+        Leg {
+            from: NORTHBOUND.to,
+            to: destination(NORTHBOUND.to, change_deg, 1000.0),
+        }
+    }
+
+    #[test]
+    fn sharp_turn_is_tightened_to_end_on_the_next_leg() {
+        // 140°: past the 120° cap. Planned at 20°, allowed up to 35°.
+        let next = after_northbound(140.0);
+        let (arc, d) = turn_arc(NORTHBOUND, next, 15.0, 20.0, 35.0);
+        let planned = turn_radius_m(15.0, 20.0);
+        // The anticipation stays at the cap...
+        assert!((d - planned * 60f64.to_radians().tan()).abs() < 0.01);
+        // ...and the radius shrinks to fit it: R = d / tan(70°), a 30° bank.
+        assert!((arc.radius_m - d / 70f64.to_radians().tan()).abs() < 0.01);
+        assert!((bank_for_turn_deg(15.0, arc.radius_m) - 30.0).abs() < 0.5);
+        // So it ends on the next leg.
+        let gap = next.guide(arc.end(), 1.0).cross_track_m;
+        assert!(gap.abs() < 0.5, "ends {gap:.1} m beside the next leg");
+    }
+
+    #[test]
+    fn sharpest_turns_are_limited_by_the_sharp_bank() {
+        // 170° would need far more than 25°: the radius stops at 25° and a gap remains, smaller
+        // than without tightening.
+        let next = after_northbound(170.0);
+        let (tight, d) = turn_arc(NORTHBOUND, next, 15.0, 20.0, 25.0);
+        let (loose, _) = turn_arc(NORTHBOUND, next, 15.0, 20.0, 20.0);
+        assert!((tight.radius_m - turn_radius_m(15.0, 25.0)).abs() < 0.01);
+        let gap = |arc: Arc| next.guide(arc.end(), 1.0).cross_track_m.abs();
+        let expected = (tight.radius_m * 85f64.to_radians().tan() - d) * 170f64.to_radians().sin();
+        assert!(
+            (gap(tight) - expected).abs() < 0.5,
+            "{} vs {expected}",
+            gap(tight)
+        );
+        assert!(
+            gap(tight) < 0.8 * gap(loose),
+            "{} vs {}",
+            gap(tight),
+            gap(loose)
+        );
     }
 
     #[test]
@@ -560,7 +615,7 @@ mod tests {
             from: NORTHBOUND.to,
             to: NORTHBOUND.from,
         };
-        let (arc, d) = turn_arc(west, south, 15.0, 35.0);
+        let (arc, d) = turn_arc(west, south, 15.0, 35.0, 35.0);
         assert_eq!(arc.sweep_deg.signum(), -1.0);
         let start = destination(west.to, 90.0, d);
         let end = destination(south.from, 180.0, d);

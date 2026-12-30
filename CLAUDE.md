@@ -41,7 +41,11 @@ writing our own FMS is the point of the project.
   (ground velocity or wind, `ground - wind` = air), `groundspeed_on_track`, `max_groundspeed_in_turn`.
   `direct_to_arc`: arc from a position and track onto the tangent line to a point, the shorter way round;
   `None` if the point is inside the turn circle or the turn exceeds 270° (the arc's progress wraps at
-  -90..270; from inside one circle the other way is always ≥ 270°). `Arc::end`. 24 tests.
+  -90..270; from inside one circle the other way is always ≥ 270°). `Arc::end`.
+  `turn_arc` above 120° of course change: the anticipation stays capped at `R tan 60°` and the radius is
+  tightened to `anticipation / tan(Δ/2)` so the arc still ends on the next leg, down to the radius of
+  `sharp_turn_bank_deg`. Beyond that the arc ends beside the next leg by `(R tan(Δ/2) - anticipation) sin Δ`,
+  which tends to 2R at a reversal. 26 tests.
   On an arc the course leads the tangent by the error ArduPlane needs to hold the arc's bank at the current
   groundspeed: bank `atan(v²/gR)`, error `bank_cd / GUIDED_P` rad (`lead_for_bank_deg`). ArduPlane banks
   in proportion to course error, so a steady turn needs a steady error.
@@ -49,7 +53,7 @@ writing our own FMS is the point of the project.
   distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished. Each arc is
   planned for the highest groundspeed of its turn (airspeed + wind if it passes downwind), so it can be held
   at full tailwind. Settings in `Tuning` (from `fms.toml`, defaults in `Tuning::default()`): lookahead time (5 s × groundspeed, at least 30 m), arc bank (20°),
-  heading gain (`GUIDED_P`, 5000), descent rate and minimum altitude. `resume()` drops a turn in progress.
+  sharp turn bank (25°: tightened arcs above 120°, closes the gap up to ~131°), heading gain (`GUIDED_P`, 5000), descent rate and minimum altitude. `resume()` drops a turn in progress.
   `distances_ahead` gives, per waypoint ahead, the distance to where its altitude is due: where the turn
   after it starts (fly-by waypoints are never overflown), the last waypoint itself. 9 tests.
 - `src/mission.rs`: downloads ArduPilot's mission (MISSION_REQUEST_LIST / COUNT / REQUEST_INT / ITEM_INT /
@@ -59,8 +63,8 @@ writing our own FMS is the point of the project.
   Replies come through a channel (`is_reply` picks them: MISSION_COUNT, MISSION_ITEM_INT); stale ones are
   dropped before each download. 4 tests.
 - `src/config.rs`: `Settings { max_bank_deg, tuning }` read from `fms.toml` with `serde` + `toml`. Keys left out
-  take the defaults; unknown keys, wrong types and out-of-range values (also NaN, and an arc bank not below the
-  bank limit) are errors: custom `enum Error { Read, Parse, Invalid }` with `Display` and `From` for `?`.
+  take the defaults; unknown keys, wrong types and out-of-range values (also NaN, a sharp turn bank not below the
+  bank limit, an arc bank above the sharp turn bank) are errors: custom `enum Error { Read, Parse, Invalid }` with `Display` and `From` for `?`.
   `load` gives `Ok(None)` for a missing file. A test keeps `fms.toml` equal to the defaults. 8 tests.
 - `src/link.rs`: `recv`, which handles the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` (course over ground, bank limit) and `GUIDED_CHANGE_ALTITUDE`
@@ -103,10 +107,13 @@ writing our own FMS is the point of the project.
   resume.
 - Direct-to tested in SITL: GUIDED while flying away from waypoint 1 (track 265°, waypoint at 107°) swung
   232 m off the direct leg; with the entry turn (left 198°) within 16 m, and 14 m for a 96° entry turn.
-- Known weakness: corners sharper than 120°. `turn_arc` caps the anticipation at 120° (tan(Δ/2) grows without
-  bound), so the arc ends beside the next leg, offset about `R (tan(Δ/2) - tan 60°) sin Δ`; SITL: 77 m at a
-  133° corner, 57 m at 153°, with R ~190 m. The entry turn makes such corners at waypoint 1 more likely.
-  Possible fix: above 120°, keep the anticipation and tighten the radius (more bank, within the limit).
+- Sharp corners tested in SITL (zig-zag, wind 4 m/s, turns planned for 26.7 m/s: R 200 m at 20°, 156 m at
+  25°), gap from the end of the arc to the next leg, as predicted by the formula: 135°: 96 m with
+  `sharp_turn_bank_deg = 20` (the old behaviour), 34 m with 25. 150°: 190 → 117 m. 177°: 372 → 298 m.
+- Known weakness: corners above ~131° and especially reversals. A fly-by arc cannot end on a nearly reversed
+  leg: a U-turn is 2R wide. The entry turn can create one at waypoint 1 (in the zig-zag test the direct leg
+  arrived at 77° and leg 2 left at 260°: 177°). Options: more sharp bank, starting sharp turns earlier where the
+  legs are long enough, or a different path for reversals (fly over, then turn back onto the leg).
 - `recv()` in `link.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
@@ -198,6 +205,8 @@ Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 C
   `HOME_LOCATION=lat,lon,alt,heading docker compose up`. The ground station cannot move the simulated plane.
   SERIAL0 = TCP 5760 for the FMS, SERIAL1 = TCP 5762 for a ground station. SITL waits for a client
   on 5760 before it starts.
+- Docker (Colima) mounts only the home directory: a `-v` volume from `/tmp` or the scratchpad arrives as an
+  empty directory. Put files to mount under the project, e.g. in `target/` (ignored by git).
 - `docker/pi`: stand-in for the Pi. Debian 13 trixie arm64 (what Pi OS Lite 64-bit is based on), user `pi`.
   Same architecture and glibc as the real Pi; no Pi kernel, UART or GPIO.
 - The `pi` service runs with 512 MB and 1 CPU. Compiling `mavlink` needs more than 512 MB, so the

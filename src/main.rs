@@ -60,9 +60,10 @@ fn load_settings(path: Option<&str>) -> Result<config::Settings> {
     };
     let t = &settings.tuning;
     println!(
-        "  max bank {}°, arc bank {}°, lookahead {} s, GUIDED_P {}, descent {} m/s, min alt {} m",
+        "  max bank {}°, arc bank {}° (sharp {}°), lookahead {} s, GUIDED_P {}, descent {} m/s, min alt {} m",
         settings.max_bank_deg,
         t.turn_bank_deg,
+        t.sharp_turn_bank_deg,
         t.lookahead_s,
         t.heading_gain,
         t.descent_rate_mps,

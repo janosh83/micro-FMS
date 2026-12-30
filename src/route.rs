@@ -26,6 +26,9 @@ pub struct Tuning {
     /// Bank used to plan turn arcs. Keep it well below the autopilot's limit, so it has bank left
     /// to correct with.
     pub turn_bank_deg: f64,
+    /// Bank allowed to tighten corners sharper than 120°, whose turns may not start earlier (see
+    /// `lnav::turn_arc`). At least `turn_bank_deg`, below the bank limit.
+    pub sharp_turn_bank_deg: f64,
     /// The autopilot's heading controller gain, centidegrees of bank per radian of course error
     /// (ArduPlane's `GUIDED_P`). Used to lead the course on an arc.
     pub heading_gain: f64,
@@ -46,6 +49,8 @@ impl Default for Tuning {
             // Well below a 30° bank limit. The SITL plane, commanded 30°, turned only as fast as
             // a coordinated 25° bank would.
             turn_bank_deg: 20.0,
+            // Closes the gap at corners up to about 131°, leaving 5° below a 30° limit.
+            sharp_turn_bank_deg: 25.0,
             // ArduPlane's default GUIDED_P.
             heading_gain: 5000.0,
             descent_rate_mps: 3.0,
@@ -137,6 +142,7 @@ impl Route {
             next,
             speed_mps,
             self.tuning.turn_bank_deg,
+            self.tuning.sharp_turn_bank_deg,
         ))
     }
 
@@ -256,6 +262,7 @@ mod tests {
     const TUNING: Tuning = Tuning {
         lookahead_s: 5.0,
         turn_bank_deg: 35.0,
+        sharp_turn_bank_deg: 35.0,
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
         min_alt_m: 30.0,

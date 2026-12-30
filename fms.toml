@@ -12,6 +12,11 @@ lookahead_s = 5.0
 # Bank used to plan turn arcs, degrees. Keep it well below max_bank_deg, so ArduPlane has bank
 # left to correct with.
 turn_bank_deg = 20.0
+# Corners sharper than 120° may not start their turn earlier (it would start absurdly early near a
+# U-turn), so their arc is tightened to still end on the next leg, banking up to this, degrees.
+# 25° covers corners up to about 131°; sharper ones end beside the next leg and rejoin it.
+# At least turn_bank_deg, and below max_bank_deg.
+sharp_turn_bank_deg = 25.0
 # ArduPlane's GUIDED_P: centidegrees of bank per radian of course error. Change it here if the
 # parameter is changed on the aircraft.
 heading_gain = 5000.0
