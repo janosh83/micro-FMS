@@ -23,19 +23,23 @@ writing our own FMS is the point of the project.
 
 ## Current state
 
-- `src/lnav.rs`: guidance along one leg (cross-track error, remaining distance, desired course) and turn
-  geometry (radius, course change, anticipation distance), 7 tests.
-- `src/route.rs`: `Route` of waypoints with the active leg; switches legs at the turn anticipation distance,
-  `None` when finished. Lookahead is time based (5 s × groundspeed, at least 30 m). 5 tests.
+- `src/lnav.rs`: guidance along a leg and along an `Arc` (cross-track, remaining distance, desired course),
+  turn geometry (radius, anticipation, `turn_arc` joining two legs), `wrap_360`. 13 tests.
+  On an arc the course leads the tangent by `lookahead / (2R)`: ArduPlane banks in proportion to course
+  error, so a steady turn needs a steady error.
+- `src/route.rs`: `Route` of waypoints with the active leg and an optional turn `Arc`. At the anticipation
+  distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished.
+  Lookahead is time based (5 s × groundspeed, at least 30 m). 6 tests.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 3 tests.
 - `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz) and `GPS_RAW_INT`
   (1 Hz), tracks the mode and, only while GUIDED, advances the route and sends its course at 2 Hz. Outside
-  GUIDED it only previews the active leg. Prints refused `COMMAND_ACK`s. The route is a hardcoded 600 m
-  square circuit at the SITL airfield; after it, the plane keeps the last course.
-- Tested in SITL (plane flies ~23.5 m/s, turn radius ~97 m at 30°): all 4 legs flown, but each 90° corner
-  overshoots 30-50 m outward. Cause: after the leg switch the aircraft is ~R off the new track by design,
-  and the lookahead law treats that as error, commanding a ~54° intercept instead of the new track.
-  Fix planned: steer along the turn arc (constant distance from the turn centre) until it meets the next leg.
+  GUIDED it only previews the active leg. Prints refused `COMMAND_ACK`s and the actual track over ground.
+  The route is a hardcoded 600 m square circuit at the SITL airfield; after it, the plane keeps the last course.
+  Arcs are planned at 20° bank while ArduPlane may use 30°.
+- Tested in SITL (~23.5 m/s, arc radius ~150 m): turns stay within 19 m outside the arc, legs settle within
+  ~5 m, no overshoot. The remaining error is roll-in lag (actual course trails the command by ~30°);
+  starting the arc 1-2 s earlier would reduce it. The SITL plane commanded 30° turned only as fast as a
+  coordinated 25° bank; the load-factor limit was not the cause (AIRSPEED_MIN 10, airspeed 22).
 - `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
@@ -46,8 +50,8 @@ writing our own FMS is the point of the project.
 1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
 2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
 3. **In progress:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
-   Done: route and leg switching. Next: fly the turn arc; then download the route from ArduPilot's
-   mission (drawn in QGroundControl's Plan view), with the FMS flying it in GUIDED, not AUTO.
+   Done: route, leg switching, turn arcs. Next: download the route from ArduPilot's mission (drawn in
+   QGroundControl's Plan view), with the FMS flying it in GUIDED, not AUTO. Then wind.
 4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)

@@ -8,7 +8,7 @@
 //! - Every command resets the heading controller's integrator, so don't send it too often.
 //! - Any mode change clears the target; it has no timeout otherwise.
 
-use crate::lnav::GRAVITY;
+use crate::lnav::{GRAVITY, wrap_360};
 use mavlink::dialects::ardupilotmega::{COMMAND_INT_DATA, HeadingType, MavCmd, MavMessage};
 
 /// ArduPlane's `custom_mode` for GUIDED.
@@ -17,13 +17,6 @@ pub const PLANE_MODE_GUIDED: u32 = 15;
 /// Centripetal acceleration in m/s² for a coordinated turn at `bank_deg`.
 pub fn turn_accel(bank_deg: f64) -> f64 {
     GRAVITY * bank_deg.to_radians().tan()
-}
-
-/// Wraps any angle into [0, 360). `rem_euclid` alone is not enough: for a tiny negative input
-/// such as -1e-15 it rounds to exactly 360.0, which ArduPlane rejects.
-pub fn wrap_360(deg: f64) -> f64 {
-    let wrapped = deg.rem_euclid(360.0);
-    if wrapped >= 360.0 { 0.0 } else { wrapped }
 }
 
 /// Fly `course_deg` over the ground, banking at most `max_bank_deg`.
@@ -46,14 +39,6 @@ mod tests {
     #[test]
     fn bank_35_is_about_6_9_m_s2() {
         assert!((turn_accel(35.0) - 6.87).abs() < 0.01);
-    }
-
-    #[test]
-    fn wrap_stays_below_360() {
-        assert_eq!(wrap_360(-1e-15), 0.0);
-        assert_eq!(wrap_360(360.0), 0.0);
-        assert_eq!(wrap_360(-90.0), 270.0);
-        assert_eq!(wrap_360(725.0), 5.0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! FMS, step 3: flies a route of several legs by sending course targets, only while the pilot
+//! FMS, step 3: flies a route of several legs, with arcs at the corners, by sending course targets, only while the pilot
 //! has selected GUIDED.
 
 mod guided;
@@ -21,7 +21,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
 /// Seconds of flight ahead used to steer back to track. Shorter overshoots, longer is sluggish.
 const LOOKAHEAD_S: f64 = 5.0;
+/// Bank limit sent to ArduPlane.
 const MAX_BANK_DEG: f64 = 30.0;
+/// Bank used to plan turn arcs, well below the limit so ArduPlane has bank left to correct with.
+/// The SITL plane, commanded 30°, only turned as fast as a coordinated 25° bank would.
+const TURN_BANK_DEG: f64 = 20.0;
 
 /// A 600 m square circuit flown clockwise from the default SITL airfield: north, east, south, west.
 fn circuit() -> Vec<Point> {
@@ -121,7 +125,7 @@ fn main() -> Result<()> {
     let mut gps_fix = false;
     let mut last_sent: Option<Instant> = None;
     let mut route =
-        Route::new(circuit(), LOOKAHEAD_S, MAX_BANK_DEG).ok_or("route needs 2 waypoints")?;
+        Route::new(circuit(), LOOKAHEAD_S, TURN_BANK_DEG).ok_or("route needs 2 waypoints")?;
     let mut finished = false;
 
     loop {
@@ -174,7 +178,10 @@ fn main() -> Result<()> {
                     lat: f64::from(p.lat) / 1e7,
                     lon: f64::from(p.lon) / 1e7,
                 };
-                let groundspeed = f64::from(p.vx).hypot(f64::from(p.vy)) / 100.0; // cm/s
+                // vx is north and vy east, both in cm/s.
+                let (vn, ve) = (f64::from(p.vx) / 100.0, f64::from(p.vy) / 100.0);
+                let groundspeed = vn.hypot(ve);
+                let track_over_ground = lnav::wrap_360(ve.atan2(vn).to_degrees());
                 // The route only moves on while the FMS is in control.
                 let guidance = if guided {
                     route.update(position, groundspeed)
@@ -197,8 +204,9 @@ fn main() -> Result<()> {
                     )?;
                 }
                 println!(
-                    "{} leg {}/{} | alt {:5.1} m | gs {:4.1} m/s | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}°",
+                    "{} {} {}/{} | alt {:5.1} m | gs {:4.1} m/s | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° (flying {:5.1}°)",
                     if guided { "CMD" } else { "   " },
+                    if route.is_turning() { "turn" } else { "leg " },
                     route.leg_number(),
                     route.leg_count(),
                     f64::from(p.relative_alt) / 1000.0,
@@ -206,6 +214,7 @@ fn main() -> Result<()> {
                     g.cross_track_m,
                     g.remaining_m,
                     g.course_deg,
+                    track_over_ground,
                 );
             }
             _ => {}

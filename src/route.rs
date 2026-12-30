@@ -1,7 +1,7 @@
-//! A route of several legs, flown one after another, with the turn started early enough
-//! to roll out on the next leg. Pure logic: no MAVLink.
+//! A route of several legs, flown one after another. Each corner is flown as an arc that starts
+//! early enough to roll out on the next leg. Pure logic: no MAVLink.
 
-use crate::lnav::{self, Guidance, Leg, Point};
+use crate::lnav::{self, Arc, Guidance, Leg, Point};
 
 /// Floor for the lookahead distance, so a slow aircraft does not steer back to track too hard.
 const MIN_LOOKAHEAD_M: f64 = 30.0;
@@ -10,6 +10,8 @@ pub struct Route {
     waypoints: Vec<Point>,
     /// Index of the waypoint the active leg starts from; the leg ends at `active + 1`.
     active: usize,
+    /// The turn onto the active leg, while it is being flown.
+    turn: Option<Arc>,
     /// Lookahead as time: the distance grows with speed, which keeps the response similar.
     lookahead_s: f64,
     bank_deg: f64,
@@ -24,6 +26,7 @@ impl Route {
         Some(Route {
             waypoints,
             active: 0,
+            turn: None,
             lookahead_s,
             bank_deg,
         })
@@ -42,6 +45,11 @@ impl Route {
         self.waypoints.len() - 1
     }
 
+    /// True while flying the arc onto the active leg.
+    pub fn is_turning(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// The leg starting at waypoint `i`, or `None` past the end of the route.
     fn leg(&self, i: usize) -> Option<Leg> {
         // `get` returns None instead of panicking when the range runs past the end.
@@ -51,35 +59,51 @@ impl Route {
         }
     }
 
-    /// Guidance on the active leg without moving to the next one: for watching outside GUIDED.
+    /// Guidance without moving on through the route: for watching outside GUIDED.
     pub fn preview(&self, aircraft: Point, groundspeed_mps: f64) -> Option<Guidance> {
         let lookahead_m = self.lookahead_m(groundspeed_mps);
-        Some(self.leg(self.active)?.guide(aircraft, lookahead_m))
+        match self.turn {
+            Some(arc) => Some(arc.guide(aircraft, lookahead_m)),
+            None => Some(self.leg(self.active)?.guide(aircraft, lookahead_m)),
+        }
     }
 
-    /// Guidance for this cycle. Moves to the next leg once the aircraft is within turn
-    /// anticipation distance of the active leg's end. Returns `None` when the route is finished.
+    /// Guidance for this cycle. Starts the turn onto the next leg once the aircraft is within
+    /// turn anticipation distance of the active leg's end, flies the arc, then the next leg.
+    /// Returns `None` when the route is finished.
     pub fn update(&mut self, aircraft: Point, groundspeed_mps: f64) -> Option<Guidance> {
         let lookahead_m = self.lookahead_m(groundspeed_mps);
-        let leg = self.leg(self.active)?;
-        let g = leg.guide(aircraft, lookahead_m);
 
-        // On the last leg there is no next track, so it ends when the waypoint is passed.
-        let switch_at_m = match self.leg(self.active + 1) {
-            Some(next) => lnav::turn_anticipation_m(
-                groundspeed_mps,
-                self.bank_deg,
-                lnav::course_change_deg(leg.track_deg(), next.track_deg()),
-            ),
-            None => 0.0,
-        };
-        if g.remaining_m > switch_at_m {
-            return Some(g);
+        // `if let` copies the Arc out (it is `Copy`), so we may still change `self.turn` below.
+        if let Some(arc) = self.turn {
+            let g = arc.guide(aircraft, lookahead_m);
+            if g.remaining_m > 0.0 {
+                return Some(g);
+            }
+            self.turn = None;
         }
 
-        // At most one leg change per cycle, so a short leg is never skipped unseen.
-        self.active += 1;
-        Some(self.leg(self.active)?.guide(aircraft, lookahead_m))
+        let leg = self.leg(self.active)?;
+        let g = leg.guide(aircraft, lookahead_m);
+        match self.leg(self.active + 1) {
+            Some(next) => {
+                let (arc, start_at_m) = lnav::turn_arc(leg, next, groundspeed_mps, self.bank_deg);
+                if g.remaining_m > start_at_m {
+                    return Some(g);
+                }
+                self.active += 1;
+                self.turn = Some(arc);
+                Some(arc.guide(aircraft, lookahead_m))
+            }
+            // The last leg has no turn after it: it ends when its waypoint is passed.
+            None => {
+                if g.remaining_m > 0.0 {
+                    return Some(g);
+                }
+                self.active += 1;
+                None
+            }
+        }
     }
 }
 
@@ -136,8 +160,25 @@ mod tests {
 
         let g = r.update(before_corner(30.0), 15.0).unwrap();
         assert_eq!(r.leg_number(), 2);
-        // South of the new eastbound leg is right of its track, so steer left of 90°: northeast.
+        assert!(r.is_turning());
+        // Just inside the start of a right turn: steer right of north, but not straight east.
         assert!(g.course_deg > 0.0 && g.course_deg < 90.0);
+    }
+
+    #[test]
+    fn turn_ends_on_next_leg() {
+        let mut r = north_then_east();
+        r.update(before_corner(30.0), 15.0);
+        assert!(r.is_turning());
+        // 40 m east of the corner, on the eastbound leg: past the arc's end, about 33 m.
+        let after = Point {
+            lat: 49.01,
+            lon: 16.0 + 40.0 / (111_320.0 * 49.01_f64.to_radians().cos()),
+        };
+        let g = r.update(after, 15.0).unwrap();
+        assert!(!r.is_turning());
+        assert_eq!(r.leg_number(), 2);
+        assert!(g.cross_track_m.abs() < 0.01);
     }
 
     #[test]
@@ -150,7 +191,7 @@ mod tests {
     #[test]
     fn finishes_after_last_waypoint() {
         let mut r = north_then_east();
-        r.update(before_corner(10.0), 15.0); // onto leg 2
+        r.update(before_corner(10.0), 15.0); // into the turn onto leg 2
         let past_end = Point {
             lat: 49.01,
             lon: 16.011,
