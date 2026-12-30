@@ -24,33 +24,42 @@ writing our own FMS is the point of the project.
 ## Current state
 
 - `src/lnav.rs`: guidance along a leg and along an `Arc` (cross-track, remaining distance, desired course),
-  turn geometry (radius, anticipation, `turn_arc` joining two legs), `wrap_360`. 13 tests.
-  On an arc the course leads the tangent by `lookahead / (2R)`: ArduPlane banks in proportion to course
-  error, so a steady turn needs a steady error.
+  turn geometry (radius, anticipation, `turn_arc` joining two legs), `wrap_360`, and wind: `Velocity`
+  (ground velocity or wind, `ground - wind` = air), `groundspeed_on_track`, `max_groundspeed_in_turn`. 19 tests.
+  On an arc the course leads the tangent by the error ArduPlane needs to hold the arc's bank at the current
+  groundspeed: bank `atan(v²/gR)`, error `bank_cd / GUIDED_P` rad (`lead_for_bank_deg`). ArduPlane banks
+  in proportion to course error, so a steady turn needs a steady error.
 - `src/route.rs`: `Route` of waypoints with the active leg and an optional turn `Arc`. At the anticipation
-  distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished.
-  Lookahead is time based (5 s × groundspeed, at least 30 m). `resume()` drops a turn in progress. 7 tests.
+  distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished. Each arc is
+  planned for the highest groundspeed of its turn (airspeed + wind if it passes downwind), so it can be held
+  at full tailwind. Settings in `Tuning`: lookahead time (5 s × groundspeed, at least 30 m), arc bank (20°),
+  heading gain (`GUIDED_P`, 5000). `resume()` drops a turn in progress. 9 tests.
 - `src/mission.rs`: downloads ArduPilot's mission (MISSION_REQUEST_LIST / COUNT / REQUEST_INT / ITEM_INT /
   ACK, 1 s timeout, 3 attempts) and picks the route: `NAV_WAYPOINT` items in global frames, without item 0
   (home on ArduPilot) and without 0,0 positions. Altitudes are ignored until VNAV. 3 tests.
 - `src/link.rs`: `recv` and `recv_until(deadline)`, which handle the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 3 tests.
-- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz) and `GPS_RAW_INT`
-  (1 Hz), downloads the mission at startup and on every switch into GUIDED. A changed plan, or a finished
+- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz), `GPS_RAW_INT`
+  and `WIND` (1 Hz; ArduPilot's estimate, direction it blows from), downloads the mission at startup and on every switch into GUIDED. A changed plan, or a finished
   route, starts a new route: direct from the aircraft to waypoint 1, then the plan. An unchanged, unfinished
   route resumes. Only while GUIDED it advances the route and sends its course at 2 Hz; outside GUIDED it
-  previews. Prints refused `COMMAND_ACK`s and the actual track over ground. After the route, the plane keeps
-  the last course. Arcs are planned at 20° bank while ArduPlane may use 30°.
+  previews. Prints refused `COMMAND_ACK`s, the actual track over ground and the wind. After the route, the
+  plane keeps the last course. Arcs are planned at 20° bank while ArduPlane may use 30°.
+  `GUIDED_P` is a constant in `TUNING`: change it there if the parameter is changed on the aircraft.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
   hence the download on entering GUIDED.
-- Tested in SITL (~23.5 m/s, arc radius ~150 m): turns stay within 19 m outside the arc, legs settle within
-  ~5 m, no overshoot. The remaining error is roll-in lag (actual course trails the command by ~30°);
-  starting the arc 1-2 s earlier would reduce it. The SITL plane commanded 30° turned only as fast as a
-  coordinated 25° bank; the load-factor limit was not the cause (AIRSPEED_MIN 10, airspeed 22).
+- Tested in SITL at Budkovice, square of 90° right turns (airspeed ~22 m/s):
+  calm: turns within 17-19 m outside the arc, legs within ~5 m, no overshoot.
+  wind 7 m/s from 120° (`SIM_WIND_SPD`/`SIM_WIND_DIR`): worst turn (crosswind to downwind) 46 m before the
+  wind work, 23 m after; upwind turns ~12 m; legs within 1-8 m.
+  The remaining error: the plane trails the arc on the outside. The SITL plane commanded 30° turned only as
+  fast as a coordinated 25° bank (~80% of the ideal turn rate) and the FMS assumes the ideal; a real plane
+  will differ, so calibrate in flight. Roll-in lag adds to it; starting arcs 1-2 s earlier would help.
+  The load-factor limit was not the cause (AIRSPEED_MIN 10, airspeed 22).
 - Mission tested in SITL: triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and
   resume. Known weakness: if GUIDED is selected while flying away from waypoint 1, the direct leg starts
   behind the U-turn and the plane swings ~250 m off it before joining.
-- `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
+- `recv()` in `link.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
 - Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near, not exactly, 0,0.
@@ -59,10 +68,9 @@ writing our own FMS is the point of the project.
 
 1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
 2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
-3. **In progress:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
-   Done: route, leg switching, turn arcs, route from ArduPilot's mission (drawn in QGroundControl's
-   Plan view; the FMS flies it in GUIDED, not AUTO). Next: wind.
-4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
+3. Multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`) Done: route, turn arcs,
+   route from ArduPilot's mission (drawn in QGroundControl's Plan view; flown in GUIDED, not AUTO), wind.
+4. **Next:** flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)
 7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)

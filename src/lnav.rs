@@ -65,10 +65,10 @@ pub struct Arc {
 impl Arc {
     /// Like `Leg::guide`, but along the circle. `remaining_m` is the arc length left, 0 or less when done.
     ///
-    /// Commanding only the circle's tangent would leave the aircraft trailing it: ArduPlane banks
-    /// in proportion to course error, so a steady bank needs a steady error. Aiming at a point one
-    /// lookahead ahead on the circle adds that lead, `lookahead / (2 · radius)`.
-    pub fn guide(&self, aircraft: Point, lookahead_m: f64) -> Guidance {
+    /// `lead_deg` is added to the circle's tangent in the direction of the turn. The autopilot
+    /// banks in proportion to course error, so holding the turn's bank needs a steady error: see
+    /// `lead_for_bank_deg`. Without it the aircraft would trail the tangent and drift outside.
+    pub fn guide(&self, aircraft: Point, lookahead_m: f64, lead_deg: f64) -> Guidance {
         let dir = self.sweep_deg.signum();
         let (e, n) = offset_m(self.center, aircraft);
         let bearing = e.atan2(n).to_degrees();
@@ -78,11 +78,7 @@ impl Arc {
         // Outside the circle is left of the path in a right turn, right of it in a left turn.
         let cross_track_m = (self.radius_m - e.hypot(n)) * dir;
         let tangent = bearing + 90.0 * dir;
-        let lead = (lookahead_m / (2.0 * self.radius_m))
-            .min(MAX_ARC_LEAD)
-            .to_degrees()
-            * dir;
-        let course = tangent + lead - (cross_track_m / lookahead_m).atan().to_degrees();
+        let course = tangent + lead_deg * dir - (cross_track_m / lookahead_m).atan().to_degrees();
 
         Guidance {
             cross_track_m,
@@ -92,8 +88,24 @@ impl Arc {
     }
 }
 
-/// Upper limit for the arc lead in radians (45°), for slow aircraft in tight turns.
-const MAX_ARC_LEAD: f64 = std::f64::consts::FRAC_PI_4;
+/// Bank of a coordinated turn of `radius_m` at `speed_mps`: the inverse of `turn_radius_m`.
+pub fn bank_for_turn_deg(speed_mps: f64, radius_m: f64) -> f64 {
+    (speed_mps.powi(2) / (GRAVITY * radius_m))
+        .atan()
+        .to_degrees()
+}
+
+/// Upper limit for the arc lead, so a very tight turn does not ask for an absurd course.
+const MAX_LEAD_DEG: f64 = 45.0;
+
+/// Course error that makes a proportional heading controller hold `bank_deg`.
+/// `gain_cd_per_rad` is its gain: centidegrees of bank per radian of error
+/// (ArduPlane's `GUIDED_P`, 5000 by default).
+pub fn lead_for_bank_deg(bank_deg: f64, gain_cd_per_rad: f64) -> f64 {
+    (bank_deg * 100.0 / gain_cd_per_rad)
+        .to_degrees()
+        .min(MAX_LEAD_DEG)
+}
 
 /// The circle that joins leg `a` onto leg `b` at their shared waypoint, flown at `speed_mps`
 /// and `bank_deg`. It starts `turn_anticipation_m` before the waypoint, tangent to `a`.
@@ -149,6 +161,94 @@ pub fn wrap_360(deg: f64) -> f64 {
     if wrapped >= 360.0 { 0.0 } else { wrapped }
 }
 
+/// A horizontal velocity, north and east components in m/s. Used for the aircraft over the
+/// ground, and for the wind: the velocity of the air itself.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Velocity {
+    pub north_mps: f64,
+    pub east_mps: f64,
+}
+
+impl Velocity {
+    /// No wind.
+    pub const CALM: Velocity = Velocity {
+        north_mps: 0.0,
+        east_mps: 0.0,
+    };
+
+    /// `speed_mps` towards `track_deg`.
+    pub fn towards(track_deg: f64, speed_mps: f64) -> Self {
+        let t = track_deg.to_radians();
+        Velocity {
+            north_mps: speed_mps * t.cos(),
+            east_mps: speed_mps * t.sin(),
+        }
+    }
+
+    /// A wind reported as meteorologists do: the direction it blows *from*.
+    pub fn wind_from(from_deg: f64, speed_mps: f64) -> Self {
+        Self::towards(from_deg + 180.0, speed_mps)
+    }
+
+    pub fn speed_mps(&self) -> f64 {
+        self.north_mps.hypot(self.east_mps)
+    }
+
+    /// Direction of motion, 0-360.
+    pub fn track_deg(&self) -> f64 {
+        wrap_360(self.east_mps.atan2(self.north_mps).to_degrees())
+    }
+}
+
+/// `a - b`, so that `ground - wind` gives the aircraft's velocity through the air. Implementing
+/// this trait is what Python does with `__sub__`.
+impl std::ops::Sub for Velocity {
+    type Output = Velocity;
+    fn sub(self, other: Velocity) -> Velocity {
+        Velocity {
+            north_mps: self.north_mps - other.north_mps,
+            east_mps: self.east_mps - other.east_mps,
+        }
+    }
+}
+
+/// Groundspeed when flying `track_deg` over the ground at `airspeed_mps` in `wind`.
+/// The aircraft crabs to cancel the crosswind; what is left of its airspeed, plus the
+/// tailwind component, moves it along the track.
+pub fn groundspeed_on_track(track_deg: f64, airspeed_mps: f64, wind: Velocity) -> f64 {
+    let along = Velocity::towards(track_deg, 1.0);
+    let tail = wind.north_mps * along.north_mps + wind.east_mps * along.east_mps;
+    let cross = wind.north_mps * along.east_mps - wind.east_mps * along.north_mps;
+    // With a crosswind stronger than the airspeed the track cannot be held at all.
+    tail + (airspeed_mps.powi(2) - cross.powi(2)).max(0.0).sqrt()
+}
+
+/// The highest groundspeed during a turn from `from_deg` through `change_deg`.
+/// Groundspeed is highest flying straight downwind and falls steadily on either side, so it is
+/// airspeed + wind if the turn passes downwind, otherwise the faster of its two ends.
+pub fn max_groundspeed_in_turn(
+    from_deg: f64,
+    change_deg: f64,
+    airspeed_mps: f64,
+    wind: Velocity,
+) -> f64 {
+    let ends = groundspeed_on_track(from_deg, airspeed_mps, wind).max(groundspeed_on_track(
+        from_deg + change_deg,
+        airspeed_mps,
+        wind,
+    ));
+    if wind.speed_mps() == 0.0 {
+        return ends;
+    }
+    // How far into the turn the downwind track lies, in the direction of the turn.
+    let to_downwind = course_change_deg(from_deg, wind.track_deg()) * change_deg.signum();
+    if to_downwind >= 0.0 && to_downwind <= change_deg.abs() {
+        airspeed_mps + wind.speed_mps()
+    } else {
+        ends
+    }
+}
+
 /// Radius of a coordinated turn: `v² / (g · tan(bank))`.
 pub fn turn_radius_m(speed_mps: f64, bank_deg: f64) -> f64 {
     speed_mps.powi(2) / (GRAVITY * bank_deg.to_radians().tan())
@@ -175,6 +275,55 @@ mod tests {
         assert_eq!(wrap_360(360.0), 0.0);
         assert_eq!(wrap_360(-90.0), 270.0);
         assert_eq!(wrap_360(725.0), 5.0);
+    }
+
+    #[test]
+    fn wind_from_west_blows_east() {
+        let w = Velocity::wind_from(270.0, 10.0);
+        assert!((w.east_mps - 10.0).abs() < 1e-9 && w.north_mps.abs() < 1e-9);
+        assert!((w.track_deg() - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn air_velocity_is_ground_minus_wind() {
+        // Flying east at 25 m/s over the ground with a 10 m/s tailwind: 15 m/s through the air.
+        let air = Velocity::towards(90.0, 25.0) - Velocity::wind_from(270.0, 10.0);
+        assert!((air.speed_mps() - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn groundspeed_with_head_tail_and_crosswind() {
+        let wind = Velocity::wind_from(0.0, 6.0); // from the north
+        assert!((groundspeed_on_track(0.0, 20.0, wind) - 14.0).abs() < 1e-9); // headwind
+        assert!((groundspeed_on_track(180.0, 20.0, wind) - 26.0).abs() < 1e-9); // tailwind
+        let cross = groundspeed_on_track(90.0, 20.0, wind);
+        assert!((cross - (400.0f64 - 36.0).sqrt()).abs() < 1e-9); // crab, so a bit slower
+        assert_eq!(groundspeed_on_track(0.0, 20.0, Velocity::CALM), 20.0);
+    }
+
+    #[test]
+    fn turn_through_downwind_reaches_full_tailwind() {
+        let wind = Velocity::wind_from(0.0, 6.0); // blows towards 180
+        // Right turn from 90 to 270 passes 180: airspeed + wind.
+        assert!((max_groundspeed_in_turn(90.0, 180.0, 20.0, wind) - 26.0).abs() < 1e-9);
+        // Right turn from 90 to 135 stops short of 180: its faster end, 135.
+        let end = groundspeed_on_track(135.0, 20.0, wind);
+        assert!((max_groundspeed_in_turn(90.0, 45.0, 20.0, wind) - end).abs() < 1e-9);
+        // Left turn from 270 to 135 passes 180.
+        assert!((max_groundspeed_in_turn(270.0, -135.0, 20.0, wind) - 26.0).abs() < 1e-9);
+        // Left turn from 90 to 0 turns away from 180.
+        let start = groundspeed_on_track(90.0, 20.0, wind);
+        assert!((max_groundspeed_in_turn(90.0, -90.0, 20.0, wind) - start).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lead_matches_arduplane_gain() {
+        // 20 m/s on a 100 m arc needs 22.2° of bank; at 5000 cd/rad that is 0.444 rad = 25.4°.
+        let bank = bank_for_turn_deg(20.0, 100.0);
+        assert!((bank - 22.18).abs() < 0.01);
+        assert!((lead_for_bank_deg(bank, 5000.0) - 25.4).abs() < 0.1);
+        assert_eq!(lead_for_bank_deg(80.0, 5000.0), MAX_LEAD_DEG);
+        assert!((bank_for_turn_deg(15.0, turn_radius_m(15.0, 35.0)) - 35.0).abs() < 1e-9);
     }
 
     #[test]
@@ -231,9 +380,9 @@ mod tests {
         let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0);
         // Halfway round: north-west of the centre, tangent 45°.
         let halfway = destination(arc.center, -45.0, arc.radius_m);
-        let g = arc.guide(halfway, 75.0);
+        let g = arc.guide(halfway, 75.0, 20.0);
         assert!(g.cross_track_m.abs() < 0.01);
-        assert!(g.course_deg > 45.0 && g.course_deg < 95.0);
+        assert!((g.course_deg - 65.0).abs() < 1e-6); // tangent 45° + lead 20°
         let quarter_turn = arc.radius_m * std::f64::consts::FRAC_PI_4;
         assert!((g.remaining_m - quarter_turn).abs() < 0.01);
     }
@@ -241,8 +390,12 @@ mod tests {
     #[test]
     fn outside_the_arc_steers_in() {
         let (arc, _) = turn_arc(NORTHBOUND, EASTBOUND, 15.0, 35.0);
-        let on = arc.guide(destination(arc.center, -45.0, arc.radius_m), 75.0);
-        let outside = arc.guide(destination(arc.center, -45.0, arc.radius_m + 20.0), 75.0);
+        let on = arc.guide(destination(arc.center, -45.0, arc.radius_m), 75.0, 20.0);
+        let outside = arc.guide(
+            destination(arc.center, -45.0, arc.radius_m + 20.0),
+            75.0,
+            20.0,
+        );
         assert!(outside.cross_track_m < 0.0); // left of a right turn
         assert!(outside.course_deg > on.course_deg);
     }
@@ -263,10 +416,11 @@ mod tests {
         let start = destination(west.to, 90.0, d);
         let end = destination(south.from, 180.0, d);
         assert!(
-            (arc.guide(start, 75.0).remaining_m - arc.radius_m * std::f64::consts::FRAC_PI_2).abs()
+            (arc.guide(start, 75.0, 20.0).remaining_m - arc.radius_m * std::f64::consts::FRAC_PI_2)
+                .abs()
                 < 0.1
         );
-        assert!(arc.guide(end, 75.0).remaining_m.abs() < 0.1);
+        assert!(arc.guide(end, 75.0, 20.0).remaining_m.abs() < 0.1);
     }
 
     #[test]

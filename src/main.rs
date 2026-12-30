@@ -8,23 +8,26 @@ mod mission;
 mod route;
 
 use link::{Result, recv};
-use lnav::Point;
+use lnav::{Point, Velocity};
 use mavlink::dialects::ardupilotmega::{
     COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType, MavCmd, MavMessage,
-    MavResult,
+    MavResult, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
-use route::Route;
+use route::{Route, Tuning};
 use std::time::{Duration, Instant};
 
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
-/// Seconds of flight ahead used to steer back to track. Shorter overshoots, longer is sluggish.
-const LOOKAHEAD_S: f64 = 5.0;
 /// Bank limit sent to ArduPlane.
 const MAX_BANK_DEG: f64 = 30.0;
-/// Bank used to plan turn arcs, well below the limit so ArduPlane has bank left to correct with.
-/// The SITL plane, commanded 30°, only turned as fast as a coordinated 25° bank would.
-const TURN_BANK_DEG: f64 = 20.0;
+const TUNING: Tuning = Tuning {
+    lookahead_s: 5.0,
+    // Well below MAX_BANK_DEG. The SITL plane, commanded 30°, turned only as fast as a
+    // coordinated 25° bank would.
+    turn_bank_deg: 20.0,
+    // ArduPlane's default GUIDED_P. Change it here if the parameter is changed on the aircraft.
+    heading_gain: 5000.0,
+};
 
 /// Asks ArduPilot to send message `id` every `interval_us` microseconds.
 fn request_interval(
@@ -84,7 +87,7 @@ fn start_route(plan: &[Point], position: Option<Point>) -> Option<Route> {
     let waypoints = std::iter::once(position)
         .chain(plan.iter().copied())
         .collect();
-    let route = Route::new(waypoints, LOOKAHEAD_S, TURN_BANK_DEG)?;
+    let route = Route::new(waypoints, TUNING)?;
     println!(
         "Route started: direct to waypoint 1, {} legs",
         route.leg_count()
@@ -131,6 +134,8 @@ fn main() -> Result<()> {
         GPS_RAW_INT_DATA::ID,
         1_000_000,
     )?;
+    // ArduPilot's own wind estimate; it only becomes meaningful once flying.
+    request_interval(&connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
 
     let mut plan = load_plan(&connection, &me, target_system).unwrap_or_default();
     let mut route: Option<Route> = None;
@@ -138,6 +143,7 @@ fn main() -> Result<()> {
     let mut guided = false;
     let mut gps_fix = false;
     let mut position: Option<Point> = None;
+    let mut wind = Velocity::CALM;
     let mut last_sent: Option<Instant> = None;
 
     loop {
@@ -185,6 +191,9 @@ fn main() -> Result<()> {
                     println!("Heading command refused: {:?}", ack.result);
                 }
             }
+            MavMessage::WIND(w) => {
+                wind = Velocity::wind_from(f64::from(w.direction), f64::from(w.speed));
+            }
             MavMessage::GPS_RAW_INT(gps) => {
                 let now_fix = gps.fix_type.to_raw() >= GpsFixType::GPS_FIX_TYPE_3D_FIX.to_raw();
                 if now_fix != gps_fix {
@@ -210,14 +219,18 @@ fn main() -> Result<()> {
                 last_sent = Some(Instant::now());
 
                 // vx is north and vy east, both in cm/s.
-                let (vn, ve) = (f64::from(p.vx) / 100.0, f64::from(p.vy) / 100.0);
-                let groundspeed = vn.hypot(ve);
-                let track_over_ground = lnav::wrap_360(ve.atan2(vn).to_degrees());
+                let ground = Velocity {
+                    north_mps: f64::from(p.vx) / 100.0,
+                    east_mps: f64::from(p.vy) / 100.0,
+                };
                 let status = format!(
-                    "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}°",
+                    "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
                     f64::from(p.relative_alt) / 1000.0,
-                    groundspeed,
-                    track_over_ground,
+                    ground.speed_mps(),
+                    ground.track_deg(),
+                    // The direction the wind comes from, as reported.
+                    lnav::wrap_360(wind.track_deg() + 180.0),
+                    wind.speed_mps(),
                 );
 
                 // `as_mut` borrows the route inside the Option, so `update` can change it in place.
@@ -227,9 +240,9 @@ fn main() -> Result<()> {
                 };
                 // The route only moves on while the FMS is in control.
                 let guidance = if guided {
-                    r.update(here, groundspeed)
+                    r.update(here, ground, wind)
                 } else {
-                    r.preview(here, groundspeed)
+                    r.preview(here, ground)
                 };
                 let Some(g) = guidance else {
                     if !finish_reported {
