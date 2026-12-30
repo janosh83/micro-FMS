@@ -3,6 +3,7 @@
 //! altitude targets, only while the pilot has selected GUIDED. This file does the MAVLink side;
 //! the decisions are in `fms.rs`.
 
+mod config;
 mod fms;
 mod guided;
 mod link;
@@ -19,22 +20,44 @@ use mavlink::dialects::ardupilotmega::{
     MavResult, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
-use route::{Tuning, Waypoint};
+use route::Waypoint;
+use std::path::Path;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
-/// Bank limit sent to ArduPlane.
-const MAX_BANK_DEG: f64 = 30.0;
-const TUNING: Tuning = Tuning {
-    lookahead_s: 5.0,
-    // Well below MAX_BANK_DEG. The SITL plane, commanded 30°, turned only as fast as a
-    // coordinated 25° bank would.
-    turn_bank_deg: 20.0,
-    // ArduPlane's default GUIDED_P. Change it here if the parameter is changed on the aircraft.
-    heading_gain: 5000.0,
-    descent_rate_mps: 3.0,
-    min_alt_m: 30.0,
-};
+const DEFAULT_ADDRESS: &str = "udpin:0.0.0.0:14550";
+const DEFAULT_SETTINGS: &str = "fms.toml";
+
+/// Reads the settings file. A file named on the command line must exist; the default one may be
+/// missing, and then the built-in defaults are used. Anything else wrong with it stops the FMS.
+fn load_settings(path: Option<&str>) -> Result<config::Settings> {
+    let file = Path::new(path.unwrap_or(DEFAULT_SETTINGS));
+    // `map_err` changes only the error, adding the file name; `?` then returns it.
+    let loaded = config::load(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let settings = match (loaded, path) {
+        (Some(settings), _) => {
+            println!("Settings from {}", file.display());
+            settings
+        }
+        (None, Some(_)) => return Err(format!("{}: no such file", file.display()).into()),
+        (None, None) => {
+            println!("No {DEFAULT_SETTINGS}: using the built-in settings");
+            config::Settings::default()
+        }
+    };
+    let t = &settings.tuning;
+    println!(
+        "  max bank {}°, arc bank {}°, lookahead {} s, GUIDED_P {}, descent {} m/s, min alt {} m",
+        settings.max_bank_deg,
+        t.turn_bank_deg,
+        t.lookahead_s,
+        t.heading_gain,
+        t.descent_rate_mps,
+        t.min_alt_m
+    );
+    Ok(settings)
+}
 
 /// Asks ArduPilot to send message `id` every `interval_us` microseconds.
 fn request_interval(
@@ -105,10 +128,25 @@ fn phase_label(phase: &Phase) -> String {
     }
 }
 
-fn main() -> Result<()> {
-    let address = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "udpin:0.0.0.0:14550".to_string());
+/// Usage: `fms [ADDRESS] [SETTINGS_FILE]`.
+///
+/// A `main` that returns `Result` prints an error with `Debug`, like `repr()` in Python: quoted,
+/// with `\n` for line breaks. So `main` prints it with `Display` itself.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    // `skip(1)` drops the program name, like `sys.argv[1:]`.
+    let mut args = std::env::args().skip(1);
+    let address = args.next().unwrap_or_else(|| DEFAULT_ADDRESS.to_string());
+    let settings = load_settings(args.next().as_deref())?;
     let connection = mavlink::connect::<MavMessage>(&address)?;
     println!("Waiting for aircraft on {address}");
 
@@ -147,7 +185,7 @@ fn main() -> Result<()> {
     // ArduPilot's own wind estimate; it only becomes meaningful once flying.
     request_interval(&connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
 
-    let mut fms = Fms::new(TUNING);
+    let mut fms = Fms::new(settings.tuning);
     if let Some(plan) = load_plan(&connection, &me, target_system) {
         fms.set_plan(plan);
     }
@@ -270,7 +308,7 @@ fn main() -> Result<()> {
                 if guided {
                     connection.send(
                         &me,
-                        &guided::change_course(target_system, g.course_deg, MAX_BANK_DEG),
+                        &guided::change_course(target_system, g.course_deg, settings.max_bank_deg),
                     )?;
                     connection.send(&me, &guided::change_altitude(target_system, v))?;
                 }

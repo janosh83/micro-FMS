@@ -2,6 +2,7 @@
 //! early enough to roll out on the next leg. Pure logic: no MAVLink.
 
 use crate::lnav::{self, Arc, Guidance, Leg, Point, Velocity};
+use serde::Deserialize;
 
 /// A waypoint of the plan: where, and optionally at what altitude (meters above home).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -10,8 +11,14 @@ pub struct Waypoint {
     pub alt_m: Option<f64>,
 }
 
-/// Settings for flying a route.
-#[derive(Debug, Clone, Copy)]
+/// Settings for flying a route, read from the `[tuning]` table of `fms.toml`.
+///
+/// `#[derive(Deserialize)]` has serde write the code that fills this struct from a file, matching
+/// keys to field names, like `Tuning(**data)` in Python but with types checked. `default` takes
+/// any key the file leaves out from `Tuning::default()`; `deny_unknown_fields` turns a misspelled
+/// key into an error instead of silently using the default.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Tuning {
     /// Lookahead as time: the distance grows with speed, which keeps the response similar.
     /// Shorter overshoots, longer is sluggish.
@@ -30,6 +37,22 @@ pub struct Tuning {
 
 /// Floor for the lookahead distance, so a slow aircraft does not steer back to track too hard.
 const MIN_LOOKAHEAD_M: f64 = 30.0;
+
+/// The values flown in SITL.
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            lookahead_s: 5.0,
+            // Well below a 30° bank limit. The SITL plane, commanded 30°, turned only as fast as
+            // a coordinated 25° bank would.
+            turn_bank_deg: 20.0,
+            // ArduPlane's default GUIDED_P.
+            heading_gain: 5000.0,
+            descent_rate_mps: 3.0,
+            min_alt_m: 30.0,
+        }
+    }
+}
 
 impl Tuning {
     pub fn lookahead_m(&self, groundspeed_mps: f64) -> f64 {

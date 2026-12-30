@@ -42,7 +42,7 @@ writing our own FMS is the point of the project.
 - `src/route.rs`: `Route` of waypoints with the active leg and an optional turn `Arc`. At the anticipation
   distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished. Each arc is
   planned for the highest groundspeed of its turn (airspeed + wind if it passes downwind), so it can be held
-  at full tailwind. Settings in `Tuning`: lookahead time (5 s × groundspeed, at least 30 m), arc bank (20°),
+  at full tailwind. Settings in `Tuning` (from `fms.toml`, defaults in `Tuning::default()`): lookahead time (5 s × groundspeed, at least 30 m), arc bank (20°),
   heading gain (`GUIDED_P`, 5000), descent rate and minimum altitude. `resume()` drops a turn in progress.
   `distances_ahead` gives, per waypoint ahead, the distance to where its altitude is due: where the turn
   after it starts (fly-by waypoints are never overflown), the last waypoint itself. 9 tests.
@@ -50,6 +50,10 @@ writing our own FMS is the point of the project.
   ACK, 1 s timeout, 3 attempts) and picks the route: `NAV_WAYPOINT` items in global frames, without item 0
   (home on ArduPilot) and without 0,0 positions, as `Waypoint { point, alt_m }`. Altitude above home:
   relative frames as they are, absolute frames minus item 0's altitude, terrain frames `None` (reported). 4 tests.
+- `src/config.rs`: `Settings { max_bank_deg, tuning }` read from `fms.toml` with `serde` + `toml`. Keys left out
+  take the defaults; unknown keys, wrong types and out-of-range values (also NaN, and an arc bank not below the
+  bank limit) are errors: custom `enum Error { Read, Parse, Invalid }` with `Display` and `From` for `?`.
+  `load` gives `Ok(None)` for a missing file. A test keeps `fms.toml` equal to the defaults. 8 tests.
 - `src/link.rs`: `recv` and `recv_until(deadline)`, which handle the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` (course over ground, bank limit) and `GUIDED_CHANGE_ALTITUDE`
   (relative frame, rate 0) as `COMMAND_INT`, 3 tests.
@@ -59,7 +63,10 @@ writing our own FMS is the point of the project.
   course and altitude at 2 Hz. Prints phase changes, refused `COMMAND_ACK`s, VNAV mode and target, track over
   ground and wind.
   Arcs are planned at 20° bank while ArduPlane may use 30°.
-  `GUIDED_P` is a constant in `TUNING`: change it there if the parameter is changed on the aircraft.
+  Usage `fms [ADDRESS] [SETTINGS_FILE]`: reads the settings before connecting and prints them. A named file
+  must exist; without one, `./fms.toml` is used if present, else the defaults. Any settings error stops it.
+  `main` prints errors with `Display` (a `main` returning `Result` would print `Debug`).
+  `GUIDED_P` is `heading_gain` in `fms.toml`: change it there if the parameter is changed on the aircraft.
 - ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
   hence the download on entering GUIDED.
 - Hold tested in SITL, wind 7 m/s: orbit held within 21 m, groundspeed 15-30 m/s around it.
@@ -90,9 +97,16 @@ writing our own FMS is the point of the project.
    route from ArduPilot's mission (drawn in QGroundControl's Plan view; flown in GUIDED, not AUTO), wind.
 4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`) Done: Standby / Enroute / Hold,
    VNAV from the waypoint altitudes (`GUIDED_CHANGE_ALTITUDE`).
-5. Load the route from a file. (`serde`, custom errors)
+5. FMS settings from a file (`fms.toml` on the Pi: lookahead, banks, `GUIDED_P`, VNAV), so tuning at the
+   field needs no rebuild; a broken file stops the FMS before it flies. (`serde`, custom errors) Done.
+   The route is *not* loaded from a file: the plan stays in ArduPilot's mission (see below).
 6. Separate receiving from control. (threads, `mpsc`)
 7. Web CDU: map and active modes in a browser. (`async`, `tokio`, `axum`)
+
+Where the plan lives: in ArduPilot's mission, uploaded by QGroundControl (USB at the field, or telemetry
+radio, also in flight), stored on the board, downloaded by the FMS on every switch into GUIDED. No network
+to the Pi needed; QGroundControl shows exactly what the FMS flies; the same mission can be flown in AUTO
+by ArduPilot alone, as a fallback and for comparison. Save plans as `.plan` files on the computer.
 
 Avoid `async` before step 7. After SITL works: run the FMS on the Pi with the plane still simulated,
 then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and within sight.
@@ -119,7 +133,8 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 
 - Crate `mavlink` 0.21. Its API changes between versions, so many online examples will not compile.
   Default features are off; only `std`, `dialect-ardupilotmega` (includes common) and the TCP, UDP and
-  serial transports are on. Add `serde` back when the web CDU needs it.
+  serial transports are on. Its `serde` feature stays off: the settings use `serde` directly. Turn it on
+  only if the web CDU needs to serialize MAVLink messages.
 - The connection ignored MAVLink 1 in testing. Real board: set `SERIALx_PROTOCOL = 2` on the Pi's port.
 - `MavHeader.system_id` is `u32`, but `target_system` in messages is `u8`.
 - Without default features there are no MAVLink 2 extension fields (feature `mav2-message-extensions`):
@@ -176,10 +191,12 @@ docker compose up sitl                         # SITL only; then run the FMS on 
 cargo run -- tcpout:127.0.0.1:5760
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # ground station to arm, takeoff, set modes
 docker compose run --rm pi bash                # shell on the simulated Pi
-cargo run -- serial:/dev/serial0:921600        # on the real Pi; match the board's baud rate
+./fms serial:/dev/serial0:921600 fms.toml      # on the real Pi (binary built above); match the board's baud rate
 ```
 
-`cargo run` without an argument listens on `udpin:0.0.0.0:14550`.
+`cargo run` without an argument listens on `udpin:0.0.0.0:14550`. The settings file is the second
+argument; on the Mac `cargo run` picks up the repo's `fms.toml`, and `docker compose up` passes it to the
+simulated Pi. On the real Pi edit it over SSH (or copy it with `scp`) and restart the FMS.
 
 `docker compose up` does not recompile: after a code change run `docker compose run --rm build` first,
 or the simulated Pi runs the old binary. Likewise `docker/sitl/run-sitl.sh` is copied into the image:

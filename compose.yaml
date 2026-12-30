@@ -34,7 +34,7 @@ services:
     cpus: 1
     depends_on:
       - sitl
-    command: /home/pi/target/release/fms tcpout:sitl:5760
+    command: /home/pi/target/release/fms tcpout:sitl:5760 /home/pi/micro-FMS/fms.toml
 
   build:
     <<: *pi-image
