@@ -1,16 +1,22 @@
-//! FMS, step 1: reads telemetry and prints what LNAV would command. Does not control the aircraft yet.
+//! FMS, step 2: follows one leg by sending course targets, but only while the pilot has selected GUIDED.
 
+mod guided;
 mod lnav;
 
 use lnav::{Leg, Point};
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, MavCmd, MavMessage,
+    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, MavCmd, MavMessage, MavResult,
 };
 use mavlink::error::MessageReadError;
 use mavlink::{MavConnection, MavHeader, MessageData};
 use std::io::ErrorKind;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const SEND_INTERVAL: Duration = Duration::from_millis(500);
+const LOOKAHEAD_M: f64 = 50.0;
+const MAX_BANK_DEG: f64 = 30.0;
 
 // One kilometer north from the default SITL airfield.
 const LEG: Leg = Leg {
@@ -72,24 +78,70 @@ fn main() -> Result<()> {
     });
     connection.send(&me, &request)?;
 
+    let target_system = u8::try_from(aircraft_id)?;
+    let mut guided = false;
+    let mut last_sent: Option<Instant> = None;
+
     loop {
         let (header, message) = recv(&connection)?;
         if header.system_id != aircraft_id {
             continue;
         }
-        if let MavMessage::GLOBAL_POSITION_INT(p) = message {
-            let position = Point {
-                lat: f64::from(p.lat) / 1e7,
-                lon: f64::from(p.lon) / 1e7,
-            };
-            let g = LEG.guide(position, 50.0);
-            println!(
-                "alt {:5.1} m | cross-track {:7.1} m | remaining {:7.1} m | want course {:5.1}°",
-                f64::from(p.relative_alt) / 1000.0,
-                g.cross_track_m,
-                g.remaining_m,
-                g.course_deg,
-            );
+        match message {
+            // The mode comes from ArduPilot's own heartbeat (component 1), about once a second.
+            MavMessage::HEARTBEAT(hb) if header.component_id == 1 => {
+                let now_guided = hb.custom_mode == guided::PLANE_MODE_GUIDED;
+                if now_guided != guided {
+                    guided = now_guided;
+                    println!(
+                        "{}",
+                        if guided {
+                            "GUIDED: FMS is steering"
+                        } else {
+                            "Not GUIDED: FMS only watches"
+                        }
+                    );
+                }
+            }
+            MavMessage::COMMAND_ACK(ack)
+                if ack.command == MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING =>
+            {
+                if ack.result != MavResult::MAV_RESULT_ACCEPTED {
+                    println!("Heading command refused: {:?}", ack.result);
+                }
+            }
+            MavMessage::GLOBAL_POSITION_INT(p) => {
+                // Before a GPS fix ArduPilot reports 0,0.
+                if p.lat == 0 && p.lon == 0 {
+                    continue;
+                }
+                // Twice a second is plenty: each command also resets ArduPlane's heading integrator.
+                if last_sent.is_some_and(|t| t.elapsed() < SEND_INTERVAL) {
+                    continue;
+                }
+                last_sent = Some(Instant::now());
+
+                let position = Point {
+                    lat: f64::from(p.lat) / 1e7,
+                    lon: f64::from(p.lon) / 1e7,
+                };
+                let g = LEG.guide(position, LOOKAHEAD_M);
+                if guided {
+                    connection.send(
+                        &me,
+                        &guided::change_course(target_system, g.course_deg, MAX_BANK_DEG),
+                    )?;
+                }
+                println!(
+                    "{} alt {:5.1} m | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}°",
+                    if guided { "CMD" } else { "   " },
+                    f64::from(p.relative_alt) / 1000.0,
+                    g.cross_track_m,
+                    g.remaining_m,
+                    g.course_deg,
+                );
+            }
+            _ => {}
         }
     }
 }

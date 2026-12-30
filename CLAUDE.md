@@ -24,19 +24,21 @@ writing our own FMS is the point of the project.
 ## Current state
 
 - `src/lnav.rs`: guidance along one leg (cross-track error, remaining distance, desired course), 3 tests.
-- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` at 10 Hz and prints
-  what LNAV wants. It does **not** command the aircraft yet. The leg is hardcoded near the SITL airfield.
+- `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 3 tests.
+- `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` at 10 Hz, tracks the mode
+  from the heartbeat and, only while GUIDED, sends LNAV's course at 2 Hz. Prints refused `COMMAND_ACK`s.
+  The single leg is hardcoded near the SITL airfield; past its end the plane keeps flying the leg's course.
+- Tested in SITL: from 50 m off track it captures with one ~27 m overshoot, then holds within 1.5 m.
 - `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
-- Known gap: before GPS lock, `GLOBAL_POSITION_INT` reports lat/lon 0,0 and LNAV prints nonsense. Ignore
-  positions until there is a fix (`GPS_RAW_INT.fix_type >= 3`, or lat/lon not both 0).
+- Positions with lat/lon both 0 (no GPS fix yet) are skipped. Checking `GPS_RAW_INT.fix_type >= 3` would be stricter.
 
 ## Roadmap
 
 1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
-2. **Next:** send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions)
-3. Multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
+2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
+3. **Next:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
 4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)
@@ -71,9 +73,12 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 - The connection ignored MAVLink 1 in testing. Real board: set `SERIALx_PROTOCOL = 2` on the Pi's port.
 - `MavHeader.system_id` is `u32`, but `target_system` in messages is `u8`.
 - We send with the aircraft's system ID and component ID 191.
-- `MAV_CMD_GUIDED_CHANGE_HEADING` (43002): param1 = type (course over ground or heading),
-  param2 = target in degrees, param3 = maximum centripetal acceleration. The generated docs say
-  deg/s for param3, which contradicts its description; check the ArduPlane source.
+- `MAV_CMD_GUIDED_CHANGE_HEADING` (43002), checked in the ArduPlane source: `COMMAND_INT` only, GUIDED only.
+  param1 = `HEADING_TYPE` (0 course over ground, 1 heading), param2 = degrees in [0, 360) (360 is DENIED),
+  param3 = centripetal acceleration in m/s² (not deg/s): bank limit `atan(a/g)`, capped by `ROLL_LIMIT_DEG`,
+  minimum 0.05. Each command resets the heading integrator, so send at ~2 Hz, not 10. Any mode change
+  clears the target.
+- Generated enums have an `Unknown(..)` variant, so use `.to_raw()` instead of `as u32`.
 - `MAV_CMD_GUIDED_CHANGE_ALTITUDE` (43001): param3 = rate in m/s, 0 = maximum; param7 (`z`) = altitude in m.
   Check which altitude frames ArduPlane accepts.
 - `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
