@@ -45,6 +45,17 @@ impl Route {
         self.waypoints.len() - 1
     }
 
+    /// True once the last waypoint has been passed.
+    pub fn is_finished(&self) -> bool {
+        self.active >= self.leg_count()
+    }
+
+    /// Continues after the pilot had control. A turn that was under way is dropped: the aircraft
+    /// has moved off its arc, so it joins the active leg directly instead.
+    pub fn resume(&mut self) {
+        self.turn = None;
+    }
+
     /// True while flying the arc onto the active leg.
     pub fn is_turning(&self) -> bool {
         self.turn.is_some()
@@ -186,6 +197,16 @@ mod tests {
         let r = north_then_east();
         assert_eq!(r.lookahead_m(0.0), MIN_LOOKAHEAD_M);
         assert_eq!(r.lookahead_m(20.0), 100.0);
+    }
+
+    #[test]
+    fn resume_drops_the_turn_but_keeps_the_leg() {
+        let mut r = north_then_east();
+        r.update(before_corner(30.0), 15.0);
+        assert!(r.is_turning());
+        r.resume();
+        assert!(!r.is_turning());
+        assert_eq!(r.leg_number(), 2);
     }
 
     #[test]

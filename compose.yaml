@@ -20,6 +20,9 @@ services:
   sitl:
     build: docker/sitl
     image: micro-fms-sitl
+    environment:
+      # Start position, e.g. HOME_LOCATION=49.08,16.35,265,300 docker compose up (default in run-sitl.sh)
+      - HOME_LOCATION
     ports:
       - "5760:5760" # SERIAL0: FMS (connect from the Mac when the pi service is not running)
       - "5762:5762" # SERIAL1: ground station, e.g. QGroundControl or MAVProxy on the Mac

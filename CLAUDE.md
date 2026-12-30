@@ -29,17 +29,27 @@ writing our own FMS is the point of the project.
   error, so a steady turn needs a steady error.
 - `src/route.rs`: `Route` of waypoints with the active leg and an optional turn `Arc`. At the anticipation
   distance it starts the arc onto the next leg, flies it, then the leg. `None` when finished.
-  Lookahead is time based (5 s × groundspeed, at least 30 m). 6 tests.
+  Lookahead is time based (5 s × groundspeed, at least 30 m). `resume()` drops a turn in progress. 7 tests.
+- `src/mission.rs`: downloads ArduPilot's mission (MISSION_REQUEST_LIST / COUNT / REQUEST_INT / ITEM_INT /
+  ACK, 1 s timeout, 3 attempts) and picks the route: `NAV_WAYPOINT` items in global frames, without item 0
+  (home on ArduPilot) and without 0,0 positions. Altitudes are ignored until VNAV. 3 tests.
+- `src/link.rs`: `recv` and `recv_until(deadline)`, which handle the read timeouts.
 - `src/guided.rs`: builds `GUIDED_CHANGE_HEADING` as `COMMAND_INT` (course over ground, bank limit), 3 tests.
 - `src/main.rs`: waits for ArduPilot's heartbeat, requests `GLOBAL_POSITION_INT` (10 Hz) and `GPS_RAW_INT`
-  (1 Hz), tracks the mode and, only while GUIDED, advances the route and sends its course at 2 Hz. Outside
-  GUIDED it only previews the active leg. Prints refused `COMMAND_ACK`s and the actual track over ground.
-  The route is a hardcoded 600 m square circuit at the SITL airfield; after it, the plane keeps the last course.
-  Arcs are planned at 20° bank while ArduPlane may use 30°.
+  (1 Hz), downloads the mission at startup and on every switch into GUIDED. A changed plan, or a finished
+  route, starts a new route: direct from the aircraft to waypoint 1, then the plan. An unchanged, unfinished
+  route resumes. Only while GUIDED it advances the route and sends its course at 2 Hz; outside GUIDED it
+  previews. Prints refused `COMMAND_ACK`s and the actual track over ground. After the route, the plane keeps
+  the last course. Arcs are planned at 20° bank while ArduPlane may use 30°.
+- ArduPlane (this version, and this crate without MAVLink 2 extensions) gives no notice of a new upload,
+  hence the download on entering GUIDED.
 - Tested in SITL (~23.5 m/s, arc radius ~150 m): turns stay within 19 m outside the arc, legs settle within
   ~5 m, no overshoot. The remaining error is roll-in lag (actual course trails the command by ~30°);
   starting the arc 1-2 s earlier would reduce it. The SITL plane commanded 30° turned only as fast as a
   coordinated 25° bank; the load-factor limit was not the cause (AIRSPEED_MIN 10, airspeed 22).
+- Mission tested in SITL: triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and
+  resume. Known weakness: if GUIDED is selected while flying away from waypoint 1, the direct leg starts
+  behind the U-turn and the plane swings ~250 m off it before joining.
 - `recv()` in `main.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.
@@ -50,8 +60,8 @@ writing our own FMS is the point of the project.
 1. Read `lnav.rs`, add a test. (structs, `impl`, tests)
 2. Send `GUIDED_CHANGE_HEADING` in SITL. (`Result`, `?`, conversions) Done.
 3. **In progress:** multi-leg route with turn anticipation, then wind. (`Vec`, borrowing, `Option`)
-   Done: route, leg switching, turn arcs. Next: download the route from ArduPilot's mission (drawn in
-   QGroundControl's Plan view), with the FMS flying it in GUIDED, not AUTO. Then wind.
+   Done: route, leg switching, turn arcs, route from ArduPilot's mission (drawn in QGroundControl's
+   Plan view; the FMS flies it in GUIDED, not AUTO). Next: wind.
 4. Flight phases as a state machine, plus VNAV. (`enum` with data, `match`)
 5. Load the route from a file. (`serde`, custom errors)
 6. Separate receiving from control. (threads, `mpsc`)
@@ -85,6 +95,10 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
   serial transports are on. Add `serde` back when the web CDU needs it.
 - The connection ignored MAVLink 1 in testing. Real board: set `SERIALx_PROTOCOL = 2` on the Pi's port.
 - `MavHeader.system_id` is `u32`, but `target_system` in messages is `u8`.
+- Without default features there are no MAVLink 2 extension fields (feature `mav2-message-extensions`):
+  e.g. no `mission_type` or `MISSION_CURRENT.mission_id`.
+- The `_INT` mission frames (e.g. 6, `GLOBAL_RELATIVE_ALT_INT`) are deprecated in the crate, but QGroundControl
+  still sends them.
 - We send with the aircraft's system ID and component ID 191.
 - `MAV_CMD_GUIDED_CHANGE_HEADING` (43002), checked in the ArduPlane source: `COMMAND_INT` only, GUIDED only.
   param1 = `HEADING_TYPE` (0 course over ground, 1 heading), param2 = degrees in [0, 360) (360 is DENIED),
@@ -112,6 +126,8 @@ then fly ArduPilot alone, and only then fly with the FMS, at a safe altitude and
 Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 CPUs, 6 GB).
 
 - `docker/sitl`: ArduPlane SITL (tag `ArduPlane-stable`) with the built-in plane model, plus MAVProxy.
+  Starts at the Budkovice model airfield (49.0804986, 16.3547408, 265 m, heading 300); override with
+  `HOME_LOCATION=lat,lon,alt,heading docker compose up`. The ground station cannot move the simulated plane.
   SERIAL0 = TCP 5760 for the FMS, SERIAL1 = TCP 5762 for a ground station. SITL waits for a client
   on 5760 before it starts.
 - `docker/pi`: stand-in for the Pi. Debian 13 trixie arm64 (what Pi OS Lite 64-bit is based on), user `pi`.
