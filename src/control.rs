@@ -171,9 +171,17 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
 
     fn engage(&mut self) {
         match self.fms.engage(self.fresh_nav()) {
-            Engage::Started { legs } => {
-                println!("Route started: direct to waypoint 1, {legs} legs")
-            }
+            Engage::Started {
+                legs,
+                entry_turn_deg,
+            } => match entry_turn_deg {
+                Some(turn) => println!(
+                    "Route started: {} turn {:.0}° onto direct to waypoint 1, {legs} legs",
+                    if turn > 0.0 { "right" } else { "left" },
+                    turn.abs()
+                ),
+                None => println!("Route started: direct to waypoint 1, {legs} legs"),
+            },
             Engage::Resumed { leg, legs } => println!("Resuming leg {leg}/{legs}"),
             // The download requested with every engage brings the final word.
             Engage::NoWaypoints => println!("No waypoints yet: checking the mission"),

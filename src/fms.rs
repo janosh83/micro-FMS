@@ -58,9 +58,11 @@ impl Phase {
 /// What happened when the pilot handed control to the FMS.
 #[derive(Debug, PartialEq)]
 pub enum Engage {
-    /// A new route: direct from the aircraft to waypoint 1, then the plan.
+    /// A new route: direct from the aircraft to waypoint 1, then the plan. `entry_turn_deg` is
+    /// the turn onto the direct leg, positive = right; `None` if the leg starts at the aircraft.
     Started {
         legs: usize,
+        entry_turn_deg: Option<f64>,
     },
     /// The interrupted route continues.
     Resumed {
@@ -114,13 +116,24 @@ impl Fms {
         let Some(nav) = nav else {
             return Engage::NoPosition;
         };
-        // `once` + `chain` builds [position, plan...] without changing `plan`, like
-        // `[position] + plan` in Python.
-        let points = std::iter::once(nav.position)
+        let Some(first) = self.plan.first() else {
+            return Engage::NoWaypoints;
+        };
+        // Turn onto the line to waypoint 1 first, so the direct leg starts where the turn rolls
+        // out. A leg from the aircraft itself would point backwards when flying away from it.
+        let entry = entry_turn(nav, first.point, &self.tuning);
+        let start = entry.map_or(nav.position, |arc| arc.end());
+        // `once` + `chain` builds [start, plan...] without changing `plan`, like
+        // `[start] + plan` in Python.
+        let points = std::iter::once(start)
             .chain(self.plan.iter().map(|wp| wp.point))
             .collect();
         let Some(route) = Route::new(points, self.tuning) else {
             return Engage::NoWaypoints;
+        };
+        let route = match entry {
+            Some(arc) => route.with_entry_turn(arc),
+            None => route,
         };
         // Same indices as the route's waypoints: the start point has no altitude constraint.
         let altitudes = std::iter::once(None)
@@ -131,7 +144,10 @@ impl Fms {
             route,
             vnav: Vnav::new(altitudes, nav.alt_m),
         };
-        Engage::Started { legs }
+        Engage::Started {
+            legs,
+            entry_turn_deg: entry.map(|arc| arc.sweep_deg),
+        }
     }
 
     /// What to command this cycle, `None` if there is nothing to fly. Moves through the route
@@ -178,13 +194,33 @@ impl Fms {
 /// A right-hand orbit that touches `last` at its end, so the aircraft rolls straight into it.
 /// Its radius is planned for full tailwind, like the route's turns.
 fn hold_after(last: lnav::Leg, nav: Nav, tuning: &Tuning) -> Orbit {
-    let airspeed = (nav.ground - nav.wind).speed_mps();
-    let radius_m = lnav::turn_radius_m(airspeed + nav.wind.speed_mps(), tuning.turn_bank_deg);
+    let radius_m = full_tailwind_radius_m(nav, tuning);
     Orbit {
         center: lnav::destination(last.to, last.track_deg() + 90.0, radius_m),
         radius_m,
         clockwise: true,
     }
+}
+
+/// Below this the track over the ground means little: on the ground, or hardly moving.
+const MIN_TRACK_SPEED_MPS: f64 = 5.0;
+/// A smaller turn onto the direct leg is left to the leg's own guidance.
+const MIN_ENTRY_TURN_DEG: f64 = 10.0;
+
+/// The turn from the aircraft's track onto the line to `to`, if one is needed and possible.
+fn entry_turn(nav: Nav, to: Point, tuning: &Tuning) -> Option<lnav::Arc> {
+    if nav.ground.speed_mps() < MIN_TRACK_SPEED_MPS {
+        return None;
+    }
+    let radius_m = full_tailwind_radius_m(nav, tuning);
+    lnav::direct_to_arc(nav.position, nav.ground.track_deg(), to, radius_m)
+        .filter(|arc| arc.sweep_deg.abs() >= MIN_ENTRY_TURN_DEG)
+}
+
+/// Radius for a turn that may pass downwind: planned for airspeed + wind, like the route's turns.
+fn full_tailwind_radius_m(nav: Nav, tuning: &Tuning) -> f64 {
+    let airspeed = (nav.ground - nav.wind).speed_mps();
+    lnav::turn_radius_m(airspeed + nav.wind.speed_mps(), tuning.turn_bank_deg)
 }
 
 fn guide_orbit(orbit: Orbit, nav: Nav, tuning: &Tuning) -> Guidance {
@@ -238,9 +274,13 @@ mod tests {
         let mut fms = Fms::new(TUNING);
         assert!(fms.set_plan(north_plan()));
         assert_eq!(fms.engage(None), Engage::NoPosition);
+        // Already flying towards waypoint 1: no entry turn.
         assert_eq!(
             fms.engage(Some(at(49.0, 16.0))),
-            Engage::Started { legs: 1 }
+            Engage::Started {
+                legs: 1,
+                entry_turn_deg: None
+            }
         );
         assert_eq!(
             fms.engage(Some(at(49.005, 16.0))),
@@ -280,9 +320,43 @@ mod tests {
         assert!(fms.update(at(49.0101, 16.0), true).is_some());
         assert!(matches!(fms.phase(), Phase::Hold { .. }));
 
+        // The waypoint is 11 m behind: too close to turn onto, so the leg starts here.
         assert_eq!(
             fms.engage(Some(at(49.0101, 16.0))),
-            Engage::Started { legs: 1 }
+            Engage::Started {
+                legs: 1,
+                entry_turn_deg: None
+            }
+        );
+    }
+
+    #[test]
+    fn flying_away_starts_with_a_turn_onto_the_direct_leg() {
+        let mut fms = Fms::new(TUNING);
+        fms.set_plan(north_plan());
+        let southbound = Nav {
+            ground: Velocity::towards(180.0, 15.0),
+            ..at(49.0, 16.0)
+        };
+        let Engage::Started {
+            entry_turn_deg: Some(turn),
+            ..
+        } = fms.engage(Some(southbound))
+        else {
+            panic!("expected an entry turn");
+        };
+        // Waypoint 1 is straight behind: a U-turn, a little more than 180° (either way round).
+        assert!(turn.abs() > 180.0 && turn.abs() < 185.0, "{turn}");
+        let Phase::Enroute { route, .. } = fms.phase() else {
+            panic!("expected Enroute");
+        };
+        assert!(route.is_turning());
+        // It turns: the course is well off the southbound track.
+        let g = fms.update(southbound, true).unwrap().lateral;
+        assert!(
+            lnav::course_change_deg(180.0, g.course_deg).abs() > 20.0,
+            "{}",
+            g.course_deg
         );
     }
 

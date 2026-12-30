@@ -25,17 +25,23 @@ writing our own FMS is the point of the project.
 
 - `src/fms.rs`: flight phases, `enum Phase { Standby, Enroute { route, vnav }, Hold { orbit, vnav } }`, and `Fms` with
   `set_plan` (a changed plan returns to Standby), `engage` (pilot selected GUIDED: resume an Enroute route,
-  otherwise start direct from the aircraft to waypoint 1; returns an `Engage` enum) and `update`. After the
+  otherwise start direct to waypoint 1; returns an `Engage` enum) and `update`. The direct-to begins with an
+  entry turn (`lnav::direct_to_arc`, radius for full tailwind) from the aircraft's track onto the line to
+  waypoint 1, and the first leg starts where it rolls out; no turn below 10° or 5 m/s groundspeed, or if
+  waypoint 1 is too close (then the leg starts at the aircraft). After the
   last waypoint it holds: a right-hand orbit tangent to the last leg at the last waypoint, radius planned
   for full tailwind, at the altitude of the last waypoint passed. `update` returns an `Output`: lateral
-  `Guidance` plus a `vnav::Target`. Phases only move on while in control. 6 tests.
+  `Guidance` plus a `vnav::Target`. Phases only move on while in control. 7 tests.
 - `src/vnav.rs`: altitude target from the waypoint altitudes ahead (meters above home). Climbs at once to
   the next altitude; descends on a path `h + distance × descent_rate / groundspeed` (3 m/s, groundspeed at
   least 10 m/s), level until it drops below the current level (top of descent); otherwise holds the last
   waypoint's altitude. Never below `min_alt_m` (30 m). Mode Climb / Level / Descent (±5 m band). 5 tests.
 - `src/lnav.rs`: guidance along a leg, an `Arc` and an `Orbit` (cross-track, remaining distance, desired course),
   turn geometry (radius, anticipation, `turn_arc` joining two legs), `wrap_360`, and wind: `Velocity`
-  (ground velocity or wind, `ground - wind` = air), `groundspeed_on_track`, `max_groundspeed_in_turn`. 19 tests.
+  (ground velocity or wind, `ground - wind` = air), `groundspeed_on_track`, `max_groundspeed_in_turn`.
+  `direct_to_arc`: arc from a position and track onto the tangent line to a point, the shorter way round;
+  `None` if the point is inside the turn circle or the turn exceeds 270° (the arc's progress wraps at
+  -90..270; from inside one circle the other way is always ≥ 270°). `Arc::end`. 24 tests.
   On an arc the course leads the tangent by the error ArduPlane needs to hold the arc's bank at the current
   groundspeed: bank `atan(v²/gR)`, error `bank_cd / GUIDED_P` rad (`lead_for_bank_deg`). ArduPlane banks
   in proportion to course error, so a steady turn needs a steady error.
@@ -94,8 +100,13 @@ writing our own FMS is the point of the project.
   resumed the old route at once, switched to the new plan 160 ms later when the download arrived. SITL
   container paused 4 s (`docker pause`): "No position for 2.1 s: not commanding", "Position back" on resume.
 - Mission tested in SITL: triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and
-  resume. Known weakness: if GUIDED is selected while flying away from waypoint 1, the direct leg starts
-  behind the U-turn and the plane swings ~250 m off it before joining.
+  resume.
+- Direct-to tested in SITL: GUIDED while flying away from waypoint 1 (track 265°, waypoint at 107°) swung
+  232 m off the direct leg; with the entry turn (left 198°) within 16 m, and 14 m for a 96° entry turn.
+- Known weakness: corners sharper than 120°. `turn_arc` caps the anticipation at 120° (tan(Δ/2) grows without
+  bound), so the arc ends beside the next leg, offset about `R (tan(Δ/2) - tan 60°) sin Δ`; SITL: 77 m at a
+  133° corner, 57 m at 153°, with R ~190 m. The entry turn makes such corners at waypoint 1 more likely.
+  Possible fix: above 120°, keep the anticipation and tighten the radius (more bank, within the limit).
 - `recv()` in `link.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
   **Not yet run** on a real board or a real Pi.

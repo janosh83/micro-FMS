@@ -83,6 +83,13 @@ impl Route {
         })
     }
 
+    /// Starts the route with `arc`, a turn onto the first leg (see `lnav::direct_to_arc`).
+    /// Takes `self` by value and gives it back changed, so it chains after `new`, like a builder.
+    pub fn with_entry_turn(mut self, arc: Arc) -> Self {
+        self.turn = Some(arc);
+        self
+    }
+
     /// Leg number, counted from 1 for display. Past the end it equals the number of legs + 1.
     pub fn leg_number(&self) -> usize {
         self.active + 1

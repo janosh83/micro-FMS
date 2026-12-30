@@ -63,6 +63,15 @@ pub struct Arc {
 }
 
 impl Arc {
+    /// Where the arc ends.
+    pub fn end(&self) -> Point {
+        destination(
+            self.center,
+            self.start_bearing_deg + self.sweep_deg,
+            self.radius_m,
+        )
+    }
+
     /// Like `Leg::guide`, but along the circle. `remaining_m` is the arc length left, 0 or less when done.
     ///
     /// `lead_deg` is added to the circle's tangent in the direction of the turn. The autopilot
@@ -195,6 +204,50 @@ pub fn turn_arc(a: Leg, b: Leg, speed_mps: f64, bank_deg: f64) -> (Arc, f64) {
         sweep_deg: change,
     };
     (arc, anticipation_m)
+}
+
+/// The longest entry turn: `Arc::guide` can tell progress apart only up to 270°.
+const MAX_ENTRY_SWEEP_DEG: f64 = 270.0;
+/// Shortest straight line left after the entry turn, so the first leg has a direction.
+const MIN_ENTRY_LEG_M: f64 = 10.0;
+
+/// The turn that starts a direct-to: from `aircraft` flying `track_deg`, an arc of `radius_m`
+/// onto the straight line to `to`. The arc ends where that line is tangent to it, so the leg
+/// from `Arc::end` to `to` starts exactly where the turn rolls out.
+///
+/// Of the two ways round, the one with less turning. `None` if neither works: `to` is so close
+/// that it lies inside the turn circle, or it would take more than 270° of turning.
+pub fn direct_to_arc(aircraft: Point, track_deg: f64, to: Point, radius_m: f64) -> Option<Arc> {
+    // `[1.0, -1.0]`: right turn, left turn. `filter_map` keeps the ways that work, like a list
+    // comprehension with an `if`; `min_by` picks the shortest. f64 has no total order (NaN),
+    // so the comparison is spelled out with `total_cmp`.
+    [1.0, -1.0]
+        .into_iter()
+        .filter_map(|dir| entry_arc(aircraft, track_deg, to, radius_m, dir))
+        .min_by(|a, b| a.sweep_deg.abs().total_cmp(&b.sweep_deg.abs()))
+        .filter(|arc| arc.sweep_deg.abs() <= MAX_ENTRY_SWEEP_DEG)
+}
+
+/// The entry arc turning one way: `dir` 1 = right, -1 = left.
+fn entry_arc(aircraft: Point, track_deg: f64, to: Point, radius_m: f64, dir: f64) -> Option<Arc> {
+    let center = destination(aircraft, track_deg + 90.0 * dir, radius_m);
+    let (e, n) = offset_m(center, to);
+    let d = e.hypot(n);
+    // Length of the tangent line from the circle to `to`.
+    if (d * d - radius_m * radius_m).sqrt() < MIN_ENTRY_LEG_M || d <= radius_m {
+        return None;
+    }
+    // The tangent point is `acos(R / d)` round from the line centre → `to`, back against the
+    // direction of the turn: flying clockwise, the aircraft heads north at the circle's west point.
+    let tangent_bearing = bearing_deg(center, to) - (radius_m / d).acos().to_degrees() * dir;
+    let start_bearing_deg = bearing_deg(center, aircraft);
+    let sweep = ((tangent_bearing - start_bearing_deg) * dir).rem_euclid(360.0);
+    Some(Arc {
+        center,
+        radius_m,
+        start_bearing_deg,
+        sweep_deg: sweep * dir,
+    })
 }
 
 impl Leg {
@@ -517,6 +570,72 @@ mod tests {
                 < 0.1
         );
         assert!(arc.guide(end, 75.0, 20.0).remaining_m.abs() < 0.1);
+    }
+
+    /// Checks that the line from the arc's end to `to` leaves along the arc's tangent.
+    fn assert_rolls_out_towards(arc: Arc, to: Point) {
+        let end = arc.end();
+        let tangent = bearing_deg(arc.center, end) + 90.0 * arc.sweep_deg.signum();
+        let error = course_change_deg(tangent, bearing_deg(end, to));
+        assert!(
+            error.abs() < 0.5,
+            "rolls out {error:.2}° off the line to the waypoint"
+        );
+    }
+
+    const ORIGIN: Point = Point {
+        lat: 49.0,
+        lon: 16.0,
+    };
+
+    #[test]
+    fn direct_to_ahead_needs_almost_no_turn() {
+        let to = destination(ORIGIN, 0.0, 2000.0);
+        let arc = direct_to_arc(ORIGIN, 0.0, to, 100.0).unwrap();
+        assert!(arc.sweep_deg.abs() < 0.1, "{}", arc.sweep_deg);
+    }
+
+    #[test]
+    fn direct_to_behind_turns_round_onto_the_line() {
+        // Flying north; the waypoint is 2 km behind and a little to the right.
+        let to = destination(ORIGIN, 175.0, 2000.0);
+        let arc = direct_to_arc(ORIGIN, 0.0, to, 100.0).unwrap();
+        // Right turn, a bit more than the 175° the waypoint is round, as the turn moves us right.
+        assert!(
+            arc.sweep_deg > 175.0 && arc.sweep_deg < 185.0,
+            "{}",
+            arc.sweep_deg
+        );
+        assert_rolls_out_towards(arc, to);
+    }
+
+    #[test]
+    fn direct_to_left_turns_left() {
+        let to = destination(ORIGIN, 250.0, 1500.0);
+        let arc = direct_to_arc(ORIGIN, 0.0, to, 100.0).unwrap();
+        assert!(
+            arc.sweep_deg < -90.0 && arc.sweep_deg > -120.0,
+            "{}",
+            arc.sweep_deg
+        );
+        assert_rolls_out_towards(arc, to);
+    }
+
+    #[test]
+    fn direct_to_abeam_turns_towards_it() {
+        // 250 m to the right: outside the right-hand circle (centre 100 m right, radius 100 m).
+        let to = destination(ORIGIN, 90.0, 250.0);
+        let arc = direct_to_arc(ORIGIN, 0.0, to, 100.0).unwrap();
+        assert!((arc.sweep_deg - 131.8).abs() < 0.5, "{}", arc.sweep_deg);
+        assert_rolls_out_towards(arc, to);
+    }
+
+    #[test]
+    fn direct_to_inside_the_turn_circle_gives_none() {
+        // 150 m to the right is inside the right-hand circle. Turning left instead would take
+        // 294°: from inside one circle the other way round is always 270° or more.
+        let to = destination(ORIGIN, 90.0, 150.0);
+        assert!(direct_to_arc(ORIGIN, 0.0, to, 100.0).is_none());
     }
 
     #[test]
