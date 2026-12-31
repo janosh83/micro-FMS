@@ -80,7 +80,6 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- GCS failsafe check (see safety rules).
 - Closed-loop simulator in `cargo test`.
 - Reversals, speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
 
@@ -93,8 +92,13 @@ altitude and within sight.
 - Never switch the aircraft into GUIDED automatically. The pilot does that.
 - Assume that if the FMS crashes, the plane keeps flying the last commanded heading. ArduPilot documents
   a timeout only for attitude targets.
-- FMS heartbeats may hide a lost ground station from ArduPilot's GCS failsafe. Settle the IDs and
-  test this on the ground before flying.
+- The FMS must not hide a lost ground station from ArduPilot's GCS failsafe. ArduPlane 4.7.3 resets
+  it only on `HEARTBEAT`, `RC_CHANNELS_OVERRIDE` or `MANUAL_CONTROL` from a system ID in
+  `MAV_GCS_SYSID`..`_HI` (default 255 only). The FMS sends as system 1 and sends none of these:
+  keep it so, and never let `MAV_GCS_SYSID`/`_HI` cover 1. Checked in SITL (`docs/testing.md`).
+- ArduPlane's defaults do nothing in GUIDED: `FS_GCS_ENABL = 0`, and `FS_LONG_ACTN = 0` means
+  "continue", so a long failsafe (GCS, or RC loss) in GUIDED would keep the FMS flying. The real
+  plane needs `FS_LONG_ACTN = 1` (RTL).
 - Geofence and return-to-launch are configured in ArduPilot, independent of this code.
 - The web CDU is read-only and listens on every network by default (`web_address`). Before it accepts any
   input (plan changes, tuning), decide who may use it: anyone on the Pi's network could reach it.

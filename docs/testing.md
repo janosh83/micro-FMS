@@ -79,6 +79,19 @@ replayed from its log: the same notes in the same order (mission, GUIDED, route 
 
 Hence the limit of 100x.
 
+## GCS failsafe
+
+2026-12-31, ArduPlane 4.7.3 SITL. The FMS on 5760, steering in GUIDED. `tools/gcs_failsafe.py`, a ground station
+(system 255) on 5762, set `FS_GCS_ENABL = 1` and `FS_LONG_ACTN = 1`, took off, selected GUIDED,
+then stopped its heartbeats:
+
+- In the air, 44-50 m: "GCS Failsafe On: switched to RTL" 5.4 s after the heartbeats stopped
+  (`FS_LONG_TIMEOUT` 5 s, heartbeats at 1 Hz). The FMS commanded throughout (50 commands), then
+  reported "Not GUIDED: FMS only watches". Same on the ground, 4.8 s.
+- Heartbeats resumed: "GCS Failsafe Cleared" within a second; the plane stayed in RTL.
+
+So the FMS's traffic (system 1, component 191, no heartbeats) does not hide a lost ground station.
+
 ## Platforms
 
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.
