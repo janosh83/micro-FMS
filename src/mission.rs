@@ -9,6 +9,7 @@
 //! It runs in its own thread, so the FMS keeps steering during a download. The receiving thread
 //! passes it ArduPilot's mission replies through a channel; it sends with the shared connection.
 
+use crate::clock::Clock;
 use crate::link::Result;
 use crate::lnav::Point;
 use crate::route::Waypoint;
@@ -18,8 +19,9 @@ use mavlink::dialects::ardupilotmega::{
 };
 use mavlink::{MavConnection, MavHeader};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+/// In clock time, like every duration here.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPTS: u32 = 3;
 
@@ -48,6 +50,7 @@ pub fn download(
     replies: &Receiver<MavMessage>,
     me: &MavHeader,
     target_system: u8,
+    clock: Clock,
 ) -> Result<Vec<MISSION_ITEM_INT_DATA>> {
     // Replies left over from an earlier, failed download would confuse this one.
     while replies.try_recv().is_ok() {}
@@ -56,7 +59,7 @@ pub fn download(
         target_system,
         target_component: 1,
     });
-    let count = exchange(connection, replies, me, &list, |m| match m {
+    let count = exchange(connection, replies, me, clock, &list, |m| match m {
         MavMessage::MISSION_COUNT(c) => Some(c.count),
         _ => None,
     })?;
@@ -68,7 +71,7 @@ pub fn download(
             target_system,
             target_component: 1,
         });
-        let item = exchange(connection, replies, me, &request, |m| match m {
+        let item = exchange(connection, replies, me, clock, &request, |m| match m {
             MavMessage::MISSION_ITEM_INT(item) if item.seq == seq => Some(item.clone()),
             _ => None,
         })?;
@@ -91,17 +94,18 @@ fn exchange<T>(
     connection: &impl MavConnection<MavMessage>,
     replies: &Receiver<MavMessage>,
     me: &MavHeader,
+    clock: Clock,
     request: &MavMessage,
     pick: impl Fn(&MavMessage) -> Option<T>,
 ) -> Result<T> {
     for _ in 0..ATTEMPTS {
         connection.send(me, request)?;
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let deadline = clock.now() + REPLY_TIMEOUT;
         loop {
             // `recv_timeout` sleeps until a message arrives or the time is up, like
             // `queue.get(timeout=...)` in Python.
-            let left = deadline.saturating_duration_since(Instant::now());
-            match replies.recv_timeout(left) {
+            let left = deadline.saturating_duration_since(clock.now());
+            match replies.recv_timeout(clock.real_time(left)) {
                 Ok(message) => {
                     if let Some(value) = pick(&message) {
                         return Ok(value);

@@ -1,7 +1,8 @@
 //! Replaying a flight log: a connection that plays back a `.tlog` instead of talking to an aircraft.
 //!
 //! `fms replay:logs/fms-0001.tlog` runs the whole FMS (control loop, mission downloads, web CDU) on
-//! a recorded flight, in real time, so a code or tuning change can be tried on the same flight.
+//! a recorded flight, in real time or faster (`--speed`), so a code or tuning change can be tried
+//! on the same flight. At a higher speed the whole FMS runs on a faster clock (`clock.rs`).
 //! What the replaying FMS sends goes nowhere. The original FMS's own messages in the log (component
 //! 191) are left out, so the replay sees only the aircraft.
 //!
@@ -9,6 +10,7 @@
 //! the replay commands. Mission downloads work because the recorded replies come back at the moments
 //! the original FMS asked for them, which is when the replay asks too.
 
+use crate::clock::Clock;
 use crate::link::FMS_COMPONENT;
 use crate::tlog;
 use mavlink::dialects::ardupilotmega::MavMessage;
@@ -19,11 +21,10 @@ use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// A longer gap between two messages is taken as the clock jumping (the Pi setting its clock when
-/// it finds a network), not as silence, and is not waited out.
+/// it finds a network), not as silence, and is not waited out. In log time, like the clock's.
 const MAX_GAP: Duration = Duration::from_secs(10);
 
 pub struct Replay {
@@ -39,21 +40,22 @@ struct State {
     pacer: Pacer,
 }
 
-/// Keeps the replay at the log's pace.
-#[derive(Default)]
+/// Keeps the replay at the log's pace, on the FMS's clock.
 struct Pacer {
-    /// The log time that plays at a given moment: set by the first message, moved by clock jumps.
+    clock: Clock,
+    /// The log time that plays at a given clock time: set by the first message, moved by clock
+    /// jumps.
     anchor: Option<(u64, Instant)>,
     last_us: u64,
 }
 
 impl Replay {
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, clock: Clock) -> io::Result<Self> {
         let file = File::open(path)?;
         Ok(Replay {
             state: Mutex::new(State {
                 log: tlog::Reader::new(BufReader::new(file)),
-                pacer: Pacer::default(),
+                pacer: Pacer::new(clock),
             }),
             finished: AtomicBool::new(false),
         })
@@ -88,7 +90,15 @@ impl Replay {
 }
 
 impl Pacer {
-    /// Sleeps until `time_us` in the log is due.
+    fn new(clock: Clock) -> Self {
+        Pacer {
+            clock,
+            anchor: None,
+            last_us: 0,
+        }
+    }
+
+    /// Sleeps until `time_us` in the log is due on the clock.
     fn wait_until(&mut self, time_us: u64) {
         let gap = Duration::from_micros(time_us.saturating_sub(self.last_us));
         if self.anchor.is_some() && (time_us < self.last_us || gap > MAX_GAP) {
@@ -100,11 +110,11 @@ impl Pacer {
         }
         self.last_us = time_us;
         // `get_or_insert` sets the anchor if there is none, and gives it back either way.
-        let (anchor_us, anchor_at) = *self.anchor.get_or_insert((time_us, Instant::now()));
+        let (anchor_us, anchor_at) = *self.anchor.get_or_insert((time_us, self.clock.now()));
         let due = anchor_at + Duration::from_micros(time_us - anchor_us);
         // `checked_duration_since` is `None` if `due` has passed: then don't wait.
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
+        if let Some(wait) = due.checked_duration_since(self.clock.now()) {
+            self.clock.sleep(wait);
         }
     }
 }
@@ -159,7 +169,7 @@ mod tests {
 
     #[test]
     fn messages_play_at_their_pace() {
-        let mut pacer = Pacer::default();
+        let mut pacer = Pacer::new(Clock::real());
         let start = Instant::now();
         pacer.wait_until(5_000_000);
         pacer.wait_until(5_050_000);
@@ -170,11 +180,22 @@ mod tests {
 
     #[test]
     fn clock_jumps_are_not_waited_out() {
-        let mut pacer = Pacer::default();
+        let mut pacer = Pacer::new(Clock::real());
         let start = Instant::now();
         pacer.wait_until(1_000_000);
         pacer.wait_until(3_600_000_000); // an hour later
         pacer.wait_until(500_000); // and back
         assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_fast_clock_plays_faster() {
+        let mut pacer = Pacer::new(Clock::with_speed(10.0));
+        let start = Instant::now();
+        pacer.wait_until(5_000_000);
+        pacer.wait_until(5_500_000); // half a second of log: 50 ms at 10x
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(45), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
     }
 }

@@ -116,10 +116,12 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         self.next_seq += 1;
     }
 
-    pub fn handle(&mut self, event: Event) -> Result<()> {
+    /// `now` is the clock's time (see `clock.rs`): `Control` never reads a clock itself, so the
+    /// caller decides what time it is, like passing `now` into a Python function to test it.
+    pub fn handle(&mut self, event: Event, now: Instant) -> Result<()> {
         match event {
-            Event::Message(header, message) => self.on_message(header, message),
-            Event::Mission(Ok(plan)) => self.on_plan(plan),
+            Event::Message(header, message) => self.on_message(header, message, now),
+            Event::Mission(Ok(plan)) => self.on_plan(plan, now),
             Event::Mission(Err(e)) => self.note(format!("Mission download failed: {e}")),
             Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
         }
@@ -133,7 +135,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
-    fn on_message(&mut self, header: MavHeader, message: MavMessage) {
+    fn on_message(&mut self, header: MavHeader, message: MavMessage, now: Instant) {
         match message {
             // The mode comes from ArduPilot's own heartbeat (component 1), about once a second.
             MavMessage::HEARTBEAT(hb) if header.component_id == 1 => {
@@ -150,7 +152,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 // Steer at once with the plan we have: the mode change cleared ArduPlane's
                 // targets. The pilot may have uploaded a new plan meanwhile, so fetch it too;
                 // if it differs, `on_plan` switches to it.
-                self.engage();
+                self.engage(now);
                 self.request_download();
             }
             MavMessage::COMMAND_ACK(ack)
@@ -188,13 +190,13 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     wind: self.wind,
                     alt_m: f64::from(p.relative_alt) / 1000.0, // mm
                 };
-                self.nav = Some((nav, Instant::now()));
+                self.nav = Some((nav, now));
             }
             _ => {}
         }
     }
 
-    fn on_plan(&mut self, plan: Plan) {
+    fn on_plan(&mut self, plan: Plan, now: Instant) {
         for line in describe_plan(&plan) {
             self.note(line);
         }
@@ -204,14 +206,14 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         if self.fms.set_plan(plan.waypoints) {
             self.note("Plan changed");
             if self.guided {
-                self.engage();
+                self.engage(now);
             }
         }
     }
 
-    fn engage(&mut self) {
+    fn engage(&mut self, now: Instant) {
         // `match` is an expression: each arm gives the message, noted once below.
-        let message = match self.fms.engage(self.fresh_nav()) {
+        let message = match self.fms.engage(self.fresh_nav(now)) {
             Engage::Started {
                 legs,
                 entry_turn_deg,
@@ -232,17 +234,17 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     }
 
     /// The last position, if it is recent enough to steer by.
-    fn fresh_nav(&self) -> Option<Nav> {
+    fn fresh_nav(&self, now: Instant) -> Option<Nav> {
         // `filter` keeps the value only if the test passes, like `x if test(x) else None`.
         self.nav
-            .filter(|(_, at)| at.elapsed() < POSITION_TIMEOUT)
+            .filter(|&(_, at)| now.saturating_duration_since(at) < POSITION_TIMEOUT)
             .map(|(nav, _)| nav)
     }
 
     /// One control cycle: guidance from the latest position, sent if the FMS is in control,
     /// then a snapshot for the web CDU.
-    pub fn tick(&mut self) -> Result<()> {
-        let output = match self.fresh_nav() {
+    pub fn tick(&mut self, now: Instant) -> Result<()> {
+        let output = match self.fresh_nav(now) {
             Some(nav) => {
                 if self.position_lost {
                     self.position_lost = false;
@@ -257,13 +259,13 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     self.position_lost = true;
                     self.note(format!(
                         "No position for {:.1} s: not commanding, ArduPlane keeps the last targets",
-                        at.elapsed().as_secs_f64()
+                        now.saturating_duration_since(at).as_secs_f64()
                     ));
                 }
                 None
             }
         };
-        self.publish(output);
+        self.publish(output, now);
         Ok(())
     }
 
@@ -317,7 +319,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
 
     /// Hands the web CDU a fresh snapshot. `send_replace` never blocks and works without a
     /// receiver, so the web server can neither slow down nor stop the control loop.
-    fn publish(&self, output: Option<Output>) {
+    fn publish(&self, output: Option<Output>, now: Instant) {
         let mut snapshot =
             Snapshot::of_fms(&self.fms, phase_label(self.fms.phase()).trim().to_string());
         snapshot.guided = self.guided;
@@ -327,7 +329,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             alt_m: nav.alt_m,
             track_deg: nav.ground.track_deg(),
             groundspeed_mps: nav.ground.speed_mps(),
-            age_s: at.elapsed().as_secs_f64(),
+            age_s: now.saturating_duration_since(at).as_secs_f64(),
         });
         snapshot.wind = Some(web::Wind::from_velocity(self.wind));
         snapshot.lateral = output.map(|o| o.lateral.into());

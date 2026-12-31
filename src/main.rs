@@ -17,6 +17,7 @@
 //! They share only the connection (it locks reading and writing separately) and talk through
 //! channels: each value sent is moved to the receiving thread, so no data is shared.
 
+mod clock;
 mod config;
 mod control;
 mod fms;
@@ -30,6 +31,7 @@ mod tlog;
 mod vnav;
 mod web;
 
+use clock::Clock;
 use control::{Control, Event};
 use link::{FMS_COMPONENT, Result, recv};
 use mavlink::dialects::ardupilotmega::{
@@ -40,15 +42,19 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// The control loop's tick. Twice a second is plenty: each course command also resets
-/// ArduPlane's heading integrator.
+/// The control loop's tick, in clock time. Twice a second is plenty: each course command also
+/// resets ArduPlane's heading integrator.
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_ADDRESS: &str = "udpin:0.0.0.0:14550";
 const DEFAULT_SETTINGS: &str = "fms.toml";
 /// An address `replay:FILE` plays a flight log back instead of connecting.
 const REPLAY_PREFIX: &str = "replay:";
+/// The fastest replay. A replay at 1000x made the threads' timing jitter tens of milliseconds of
+/// clock time: a mission download timed out and half the ticks saw another position. 50x differed
+/// from real time in one tick of 179.
+const MAX_SPEED: f64 = 100.0;
 
 /// Reads the settings file. A file named on the command line must exist; the default one may be
 /// missing, and then the built-in defaults are used. Anything else wrong with it stops the FMS.
@@ -120,7 +126,29 @@ fn request_interval(
     Ok(())
 }
 
-/// Usage: `fms [ADDRESS] [SETTINGS_FILE]`, where ADDRESS may be `replay:FILE` for a flight log.
+/// Takes `--speed N` out of the arguments: the replay's speed, 1 (real time) if not given.
+fn take_speed(args: &mut Vec<String>) -> Result<f64> {
+    let Some(i) = args.iter().position(|a| a == "--speed") else {
+        return Ok(1.0);
+    };
+    args.remove(i);
+    if i == args.len() {
+        return Err("--speed needs a value, e.g. --speed 10".into());
+    }
+    let text = args.remove(i);
+    // `parse` works out the type to parse from the annotation on `speed`.
+    let speed: f64 = text
+        .parse()
+        .map_err(|_| format!("--speed {text}: not a number"))?;
+    // Written so that NaN, which fails every comparison, is refused too.
+    if !(speed > 0.0 && speed <= MAX_SPEED) {
+        return Err(format!("--speed {text}: must be above 0 and at most {MAX_SPEED}").into());
+    }
+    Ok(speed)
+}
+
+/// Usage: `fms [ADDRESS] [SETTINGS_FILE] [--speed N]`, where ADDRESS may be `replay:FILE` for a
+/// flight log, and `--speed` replays it N times as fast as real time.
 ///
 /// A `main` that returns `Result` prints an error with `Debug`, like `repr()` in Python: quoted,
 /// with `\n` for line breaks. So `main` prints it with `Display` itself.
@@ -136,8 +164,15 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     // `skip(1)` drops the program name, like `sys.argv[1:]`.
-    let mut args = std::env::args().skip(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let speed = take_speed(&mut args)?;
+    let mut args = args.into_iter();
     let address = args.next().unwrap_or_else(|| DEFAULT_ADDRESS.to_string());
+    let replay_path = address.strip_prefix(REPLAY_PREFIX);
+    // Checked before anything starts: a fast clock in flight would make every timeout wrong.
+    if replay_path.is_none() && speed != 1.0 {
+        return Err("--speed is only for a replay (replay:FILE)".into());
+    }
     let settings = load_settings(args.next().as_deref())?;
     // Started first, so the page answers (showing "no aircraft") while we wait for one.
     let (web_tx, web_rx) = tokio::sync::watch::channel(web::Snapshot::default());
@@ -145,10 +180,16 @@ fn run() -> Result<()> {
     // Either kind of connection goes to the same `fly`. It is generic, so the compiler makes one
     // version of it for each; neither knows about the other. (`Box<dyn MavConnection>` would be
     // the alternative: one version, deciding at run time, like Python always does.)
-    if let Some(path) = address.strip_prefix(REPLAY_PREFIX) {
-        println!("Replaying {path} in real time; commands go nowhere, no new log");
-        let replay = replay::Replay::open(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-        let result = fly(&replay, settings, web_tx);
+    if let Some(path) = replay_path {
+        let clock = Clock::with_speed(speed);
+        if speed == 1.0 {
+            println!("Replaying {path} in real time; commands go nowhere, no new log");
+        } else {
+            println!("Replaying {path} at {speed}x; commands go nowhere, no new log");
+        }
+        let replay =
+            replay::Replay::open(Path::new(path), clock).map_err(|e| format!("{path}: {e}"))?;
+        let result = fly(&replay, settings, web_tx, clock);
         // The end of the log ends the FMS like a lost link, but that is how a replay finishes.
         if replay.finished() {
             println!("Replay finished: end of {path}");
@@ -161,15 +202,17 @@ fn run() -> Result<()> {
             start_log(&settings.log_dir),
         );
         println!("Waiting for aircraft on {address}");
-        fly(&connection, settings, web_tx)
+        fly(&connection, settings, web_tx, Clock::real())
     }
 }
 
-/// Finds the aircraft, then runs the FMS's threads on `connection` until the link ends.
+/// Finds the aircraft, then runs the FMS's threads on `connection` until the link ends. All of
+/// them take their time from `clock`.
 fn fly(
     connection: &impl MavConnection<MavMessage>,
     settings: config::Settings,
     web_tx: tokio::sync::watch::Sender<web::Snapshot>,
+    clock: Clock,
 ) -> Result<()> {
     // ArduPilot is identified by a heartbeat from component 1.
     let aircraft_id = loop {
@@ -225,11 +268,12 @@ fn fly(
                 download_requests,
                 replies,
                 mission_events,
+                clock,
             )
         });
         let mut control = Control::new(connection, me, target_system, settings, downloads, web_tx);
         control.request_download();
-        run_control(&mut control, events)
+        run_control(&mut control, events, clock)
         // Returning drops `control` and `events`, so the other threads find their channels
         // closed and end, and the scope can finish.
     })
@@ -276,11 +320,12 @@ fn serve_downloads(
     requests: Receiver<()>,
     replies: Receiver<MavMessage>,
     events: Sender<Event>,
+    clock: Clock,
 ) {
     // `recv` waits for a request; it fails once every `Sender` is dropped.
     while requests.recv().is_ok() {
         while requests.try_recv().is_ok() {}
-        let result = mission::download(connection, &replies, &me, target_system)
+        let result = mission::download(connection, &replies, &me, target_system, clock)
             .map(|items| mission::plan(&items))
             // The error becomes text: a `Box<dyn Error>` cannot be moved between threads.
             .map_err(|e| e.to_string());
@@ -294,12 +339,13 @@ fn serve_downloads(
 fn run_control<C: MavConnection<MavMessage>>(
     control: &mut Control<C>,
     events: Receiver<Event>,
+    clock: Clock,
 ) -> Result<()> {
-    let mut next_tick = Instant::now();
+    let mut next_tick = clock.now();
     loop {
-        let now = Instant::now();
+        let now = clock.now();
         if now >= next_tick {
-            control.tick()?;
+            control.tick(now)?;
             next_tick += SEND_INTERVAL;
             // After a stall, carry on from now rather than catch up with a burst of ticks.
             if next_tick < now {
@@ -307,8 +353,9 @@ fn run_control<C: MavConnection<MavMessage>>(
             }
             continue;
         }
-        match events.recv_timeout(next_tick - now) {
-            Ok(event) => control.handle(event)?,
+        match events.recv_timeout(clock.real_time(next_tick - now)) {
+            // The time after waiting, when the event came in.
+            Ok(event) => control.handle(event, clock.now())?,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("receiving stopped".into()),
         }

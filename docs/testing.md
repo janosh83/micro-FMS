@@ -68,6 +68,17 @@ held the flight's events (entry turns, plan change, position lost and back).
 replayed from its log: the same notes in the same order (mission, GUIDED, route started, phases),
 179 commanded ticks against 180 in the original. A log cut mid-record replays to its end.
 
+`--speed`, same log (`fms-0003.tlog`, 102.5 s at 1x), commands compared with the 1x replay:
+
+| Speed | Took | Commands differing (of 179) | Notes |
+|-------|------|-----------------------------|-------|
+| 10x   | 10.5 s | 0 | same |
+| 50x   | 2.0 s  | 1 (a position 0.1 s earlier) | same |
+| 200x  | 0.5 s  | 26 | same |
+| 1000x | 0.1 s  | 90 | a mission download timed out |
+
+Hence the limit of 100x.
+
 ## Platforms
 
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.

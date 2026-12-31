@@ -30,8 +30,11 @@ results. Add new test results there, not here.
 - The flight log is a wrapper around the connection (`tlog::Logged`, implementing `MavConnection`):
   everything sent or received through it is logged, so new code needs nothing extra. Logging
   never stops the FMS: a failed write ends the log only. `replay:FILE` as the address swaps in
-  `replay::Replay`, which plays a log back in real time; `fly` in `main.rs` is generic over both.
+  `replay::Replay`, which plays a log back; `fly` in `main.rs` is generic over both.
   The FMS's own messages (component 191, `link::FMS_COMPONENT`) are skipped on replay.
+- Time comes from `clock::Clock` (real time, or N× for `--speed` in a replay), never from
+  `Instant::now()` directly. `Control::handle` and `tick` take `now` as an argument. Durations are
+  in clock time; convert with `clock.real_time()` only for actual waiting (`recv_timeout`, sleep).
 - The web CDU has view types of its own, so its JSON does not follow internal changes.
 - Settings errors stop the FMS before it connects. A broken `fms.toml` must never fly.
   A test keeps `fms.toml` equal to `Tuning::default()`.
@@ -74,8 +77,8 @@ results. Add new test results there, not here.
 Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threads, web CDU).
 Candidates next:
 
-- Faster-than-real-time replay: needs a clock that `Control` and the tick take from outside
-  (now `Instant::now()`), and a way to compare a replay's commands with the original's.
+- Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
+  Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
 - GCS failsafe check (see safety rules).
 - Closed-loop simulator in `cargo test`.
@@ -158,6 +161,7 @@ cargo clippy
 docker compose up sitl                         # SITL only, then:
 cargo run -- tcpout:127.0.0.1:5760             # FMS on the Mac; CDU on http://localhost:8080
 cargo run -- replay:logs/fms-0001.tlog         # play a flight log back in real time
+cargo run -- replay:logs/fms-0001.tlog --speed 10   # ... ten times as fast (at most 100)
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # arm, takeoff, set modes
 docker compose run --rm build && docker compose up                 # SITL + FMS on the simulated Pi
 ./deploy.sh [HOST] [--config]                  # build and copy to the real Pi

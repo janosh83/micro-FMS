@@ -86,10 +86,14 @@ the FMS flies on without it.
 
 ```sh
 cargo run -- replay:logs/fms-0003.tlog
+cargo run -- replay:logs/fms-0003.tlog --speed 10   # ten times as fast
 ```
 
 This plays a flight log back through the whole FMS (control loop, mission downloads, web CDU) in
-real time, instead of connecting to an aircraft. Change the code or `fms.toml` and replay the same
+real time, instead of connecting to an aircraft. `--speed N` (above 0, at most 100) runs the whole
+FMS on a clock N times as fast: ticks, position age, mission timeouts and the replay's pace
+together. Up to 10x the decisions matched real time exactly; at 50x one tick in 179 saw a
+position 0.1 s earlier. Change the code or `fms.toml` and replay the same
 flight to see what the FMS would have decided. The replaying FMS's commands go nowhere, the
 original FMS's messages in the log are left out, and no new log is written. The aircraft in the log
 doesn't react to the replay's commands, so a replay shows the decisions, not their effect. Logs
@@ -110,7 +114,8 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/config.rs` | Settings from `fms.toml` |
 | `src/link.rs` | MAVLink receive with timeout handling |
 | `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file, and a reader |
-| `src/replay.rs` | A connection that plays a `.tlog` back in real time |
+| `src/replay.rs` | A connection that plays a `.tlog` back at the clock's pace |
+| `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
@@ -178,8 +183,8 @@ With the flight controller on the Pi's UART (match the board's baud rate):
 ./fms serial:/dev/serial0:921600 fms.toml
 ```
 
-Usage: `fms [ADDRESS] [SETTINGS_FILE]`. ADDRESS is a MAVLink address as above, or `replay:FILE`
-to play back a flight log. Without an address it listens on `udpin:0.0.0.0:14550`.
+Usage: `fms [ADDRESS] [SETTINGS_FILE] [--speed N]`. ADDRESS is a MAVLink address as above, or
+`replay:FILE` to play back a flight log, `--speed N` times as fast as real time (replay only). Without an address it listens on `udpin:0.0.0.0:14550`.
 Without a settings file it uses `./fms.toml` if present, else the defaults.
 
 ## Hardware
