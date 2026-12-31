@@ -61,6 +61,13 @@ Triangle uploaded with takeoff and RTL items, flown with a LOITER interruption a
 Events every 0.5 s. During a 4 s SITL pause they kept coming with the position age growing. The log
 held the flight's events (entry turns, plan change, position lost and back).
 
+## Flight log and replay
+
+2026-12-31: a 45 s run logged 1,736 messages (both directions, about 6 MB an hour), read back by
+`pymavlink` with no bad data. A SITL flight (takeoff, then GUIDED for 90 s with an entry turn of 46°)
+replayed from its log: the same notes in the same order (mission, GUIDED, route started, phases),
+179 commanded ticks against 180 in the original. A log cut mid-record replays to its end.
+
 ## Platforms
 
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.

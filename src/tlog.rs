@@ -12,9 +12,9 @@
 
 use mavlink::dialects::ardupilotmega::MavMessage;
 use mavlink::error::{MessageReadError, MessageWriteError};
-use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkVersion};
+use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkReader, MavlinkVersion};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -77,6 +77,66 @@ fn io_error(e: MessageWriteError) -> io::Error {
         MessageWriteError::Io(e) => e,
         other => io::Error::other(other.to_string()),
     }
+}
+
+/// MAVLink frames start with one of these bytes; the rest of the header tells the length.
+const MAGIC_V1: u8 = 0xFE;
+const MAGIC_V2: u8 = 0xFD;
+/// Bit in a MAVLink 2 frame's `incompat_flags`: a 13-byte signature follows the checksum.
+const SIGNED: u8 = 0x01;
+
+/// Reads a `.tlog` back, record by record: ours, or one written by QGroundControl or MAVProxy.
+pub struct Reader<R: Read> {
+    input: R,
+}
+
+impl<R: Read> Reader<R> {
+    pub fn new(input: R) -> Self {
+        Reader { input }
+    }
+
+    /// The next record: its time and its frame's bytes. `None` at the end of the log, also when
+    /// the last record was cut short (power lost while it was written).
+    pub fn next_record(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        match self.read_record() {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    fn read_record(&mut self) -> io::Result<(u64, Vec<u8>)> {
+        let mut time = [0; 8];
+        self.input.read_exact(&mut time)?;
+        // The frame's length is in its header, which differs between the versions:
+        // v1: magic, length, sequence, system, component, message id (1 byte), payload, 2 CRC.
+        // v2: magic, length, incompat flags, compat flags, sequence, system, component,
+        //     message id (3 bytes), payload, 2 CRC, maybe a 13-byte signature.
+        let mut start = [0; 3];
+        self.input.read_exact(&mut start)?;
+        let [magic, payload, flags] = start;
+        let length = match magic {
+            MAGIC_V1 => 6 + usize::from(payload) + 2,
+            MAGIC_V2 if flags & SIGNED != 0 => 10 + usize::from(payload) + 2 + 13,
+            MAGIC_V2 => 10 + usize::from(payload) + 2,
+            // Without a frame where one should start, there is no telling where the next
+            // record is.
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("not a MAVLink frame (starts with {magic:#04x})"),
+                ));
+            }
+        };
+        let mut frame = start.to_vec();
+        frame.resize(length, 0);
+        self.input.read_exact(&mut frame[3..])?;
+        Ok((u64::from_be_bytes(time), frame))
+    }
+}
+
+/// One frame's bytes as a message. A `&[u8]` is itself a `Read`er, like `io.BytesIO`.
+pub fn parse(frame: &[u8]) -> Result<(MavHeader, MavMessage), MessageReadError> {
+    MavlinkReader::new(frame).read_any_message::<MavMessage>()
 }
 
 /// Microseconds since 1970, the `.tlog` timestamp.
@@ -211,8 +271,19 @@ impl<C: MavConnection<MavMessage>> MavConnection<MavMessage> for Logged<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mavlink::MavlinkReader;
     use mavlink::dialects::ardupilotmega::HEARTBEAT_DATA;
+
+    /// The next message with its time, skipping frames that do not parse.
+    fn next_message<R: Read>(
+        reader: &mut Reader<R>,
+    ) -> io::Result<Option<(u64, MavHeader, MavMessage)>> {
+        while let Some((time, frame)) = reader.next_record()? {
+            if let Ok((header, message)) = parse(&frame) {
+                return Ok(Some((time, header, message)));
+            }
+        }
+        Ok(None)
+    }
 
     fn heartbeat() -> (MavHeader, MavMessage) {
         let header = MavHeader {
@@ -252,6 +323,43 @@ mod tests {
         log.write(2, header, &message).unwrap();
         assert_eq!(log.out.len(), 2 * first);
         assert_eq!(log.out[first..first + 8], 2u64.to_be_bytes());
+    }
+
+    #[test]
+    fn the_reader_gives_back_what_was_written() {
+        let (header, message) = heartbeat();
+        let mut log = Tlog::new(Vec::new());
+        log.write(1_000, header, &message).unwrap();
+        log.write(2_000, header, &message).unwrap();
+        let mut reader = Reader::new(&log.out[..]);
+        assert_eq!(
+            next_message(&mut reader).unwrap(),
+            Some((1_000, header, message.clone()))
+        );
+        assert_eq!(
+            next_message(&mut reader).unwrap(),
+            Some((2_000, header, message))
+        );
+        assert_eq!(next_message(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn a_record_cut_short_ends_the_log() {
+        let (header, message) = heartbeat();
+        let mut log = Tlog::new(Vec::new());
+        log.write(1, header, &message).unwrap();
+        log.write(2, header, &message).unwrap();
+        let cut = &log.out[..log.out.len() - 3];
+        let mut reader = Reader::new(cut);
+        assert!(next_message(&mut reader).unwrap().is_some());
+        assert_eq!(next_message(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn garbage_is_an_error() {
+        let mut bytes = 5u64.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&[0x42; 20]);
+        assert!(Reader::new(&bytes[..]).next_record().is_err());
     }
 
     #[test]

@@ -24,13 +24,14 @@ mod guided;
 mod link;
 mod lnav;
 mod mission;
+mod replay;
 mod route;
 mod tlog;
 mod vnav;
 mod web;
 
 use control::{Control, Event};
-use link::{Result, recv};
+use link::{FMS_COMPONENT, Result, recv};
 use mavlink::dialects::ardupilotmega::{
     COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, MavCmd, MavMessage, WIND_DATA,
 };
@@ -46,6 +47,8 @@ use std::time::{Duration, Instant};
 const SEND_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_ADDRESS: &str = "udpin:0.0.0.0:14550";
 const DEFAULT_SETTINGS: &str = "fms.toml";
+/// An address `replay:FILE` plays a flight log back instead of connecting.
+const REPLAY_PREFIX: &str = "replay:";
 
 /// Reads the settings file. A file named on the command line must exist; the default one may be
 /// missing, and then the built-in defaults are used. Anything else wrong with it stops the FMS.
@@ -117,7 +120,7 @@ fn request_interval(
     Ok(())
 }
 
-/// Usage: `fms [ADDRESS] [SETTINGS_FILE]`.
+/// Usage: `fms [ADDRESS] [SETTINGS_FILE]`, where ADDRESS may be `replay:FILE` for a flight log.
 ///
 /// A `main` that returns `Result` prints an error with `Debug`, like `repr()` in Python: quoted,
 /// with `\n` for line breaks. So `main` prints it with `Display` itself.
@@ -139,15 +142,38 @@ fn run() -> Result<()> {
     // Started first, so the page answers (showing "no aircraft") while we wait for one.
     let (web_tx, web_rx) = tokio::sync::watch::channel(web::Snapshot::default());
     web::start(settings.web_address.clone(), web_rx);
-    let connection = tlog::Logged::new(
-        mavlink::connect::<MavMessage>(&address)?,
-        start_log(&settings.log_dir),
-    );
-    println!("Waiting for aircraft on {address}");
+    // Either kind of connection goes to the same `fly`. It is generic, so the compiler makes one
+    // version of it for each; neither knows about the other. (`Box<dyn MavConnection>` would be
+    // the alternative: one version, deciding at run time, like Python always does.)
+    if let Some(path) = address.strip_prefix(REPLAY_PREFIX) {
+        println!("Replaying {path} in real time; commands go nowhere, no new log");
+        let replay = replay::Replay::open(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+        let result = fly(&replay, settings, web_tx);
+        // The end of the log ends the FMS like a lost link, but that is how a replay finishes.
+        if replay.finished() {
+            println!("Replay finished: end of {path}");
+            return Ok(());
+        }
+        result
+    } else {
+        let connection = tlog::Logged::new(
+            mavlink::connect::<MavMessage>(&address)?,
+            start_log(&settings.log_dir),
+        );
+        println!("Waiting for aircraft on {address}");
+        fly(&connection, settings, web_tx)
+    }
+}
 
+/// Finds the aircraft, then runs the FMS's threads on `connection` until the link ends.
+fn fly(
+    connection: &impl MavConnection<MavMessage>,
+    settings: config::Settings,
+    web_tx: tokio::sync::watch::Sender<web::Snapshot>,
+) -> Result<()> {
     // ArduPilot is identified by a heartbeat from component 1.
     let aircraft_id = loop {
-        let (header, message) = recv(&connection)?;
+        let (header, message) = recv(connection)?;
         if let MavMessage::HEARTBEAT(_) = message
             && header.component_id == 1
         {
@@ -156,29 +182,29 @@ fn run() -> Result<()> {
     };
     println!("Aircraft found, system_id = {aircraft_id}");
 
-    // The companion computer uses the aircraft's system ID and its own component ID, 191.
+    // The companion computer uses the aircraft's system ID and a component ID of its own.
     let me = MavHeader {
         system_id: aircraft_id,
-        component_id: 191,
+        component_id: FMS_COMPONENT,
         sequence: 0,
     };
     let target_system = u8::try_from(aircraft_id)?;
     request_interval(
-        &connection,
+        connection,
         &me,
         target_system,
         GLOBAL_POSITION_INT_DATA::ID,
         100_000,
     )?;
     request_interval(
-        &connection,
+        connection,
         &me,
         target_system,
         GPS_RAW_INT_DATA::ID,
         1_000_000,
     )?;
     // ArduPilot's own wind estimate; it only becomes meaningful once flying.
-    request_interval(&connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
+    request_interval(connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
 
     // A channel is a queue between threads, like Python's `queue.Queue`: `Sender` puts, `Receiver`
     // gets. `mpsc` = multiple producer, single consumer: senders can be cloned, receivers not.
@@ -186,7 +212,6 @@ fn run() -> Result<()> {
     let (replies_tx, replies) = mpsc::channel();
     let (downloads, download_requests) = mpsc::channel();
     let mission_events = events_tx.clone();
-    let connection = &connection;
 
     // Scoped threads may borrow from this function (here the connection) because the scope waits
     // for them all before it returns. `move` hands each thread its own senders and receivers.

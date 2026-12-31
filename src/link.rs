@@ -5,6 +5,9 @@ use mavlink::error::MessageReadError;
 use mavlink::{MavConnection, MavHeader};
 use std::io::ErrorKind;
 
+/// The FMS's component ID, sent with the aircraft's system ID.
+pub const FMS_COMPONENT: u8 = 191;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Waits for the next message. The connection gives up after a short read timeout
@@ -29,6 +32,8 @@ fn try_recv(
         {
             Ok(None)
         }
+        // The crate's own message for this dumps the error with `{:#?}`, over several lines.
+        Err(MessageReadError::Io(e)) => Err(e.into()),
         Err(e) => Err(e.into()),
     }
 }

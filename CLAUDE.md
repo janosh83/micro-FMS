@@ -29,7 +29,9 @@ results. Add new test results there, not here.
   never blocks). `async` only in `web.rs`, in its own thread.
 - The flight log is a wrapper around the connection (`tlog::Logged`, implementing `MavConnection`):
   everything sent or received through it is logged, so new code needs nothing extra. Logging
-  never stops the FMS: a failed write ends the log only.
+  never stops the FMS: a failed write ends the log only. `replay:FILE` as the address swaps in
+  `replay::Replay`, which plays a log back in real time; `fly` in `main.rs` is generic over both.
+  The FMS's own messages (component 191, `link::FMS_COMPONENT`) are skipped on replay.
 - The web CDU has view types of its own, so its JSON does not follow internal changes.
 - Settings errors stop the FMS before it connects. A broken `fms.toml` must never fly.
   A test keeps `fms.toml` equal to `Tuning::default()`.
@@ -72,7 +74,8 @@ results. Add new test results there, not here.
 Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threads, web CDU).
 Candidates next:
 
-- Replay of a flight log through `Control` (the log itself is done: `tlog.rs`).
+- Faster-than-real-time replay: needs a clock that `Control` and the tick take from outside
+  (now `Instant::now()`), and a way to compare a replay's commands with the original's.
 - `systemd` service on the Pi.
 - GCS failsafe check (see safety rules).
 - Closed-loop simulator in `cargo test`.
@@ -134,6 +137,9 @@ altitude and within sight.
 
 Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 CPUs, 6 GB).
 
+- SITL keeps its parameters between runs. `RTL_AUTOLAND = 1` is set there: the stored mission has a
+  DO_LAND_START, and ArduPlane refuses to arm without it. A `pymavlink` script run in the `sitl`
+  container (`docker exec`) can act as the pilot: mode TAKEOFF, arm, then GUIDED.
 - Docker (Colima) mounts only the home directory: a `-v` volume from `/tmp` or the scratchpad arrives as an
   empty directory. Put files to mount under the project, e.g. in `target/` (ignored by git).
 - SITL: SERIAL0 = TCP 5760 for the FMS, SERIAL1 = TCP 5762 for a ground station. SITL waits for a client
@@ -151,6 +157,7 @@ cargo test
 cargo clippy
 docker compose up sitl                         # SITL only, then:
 cargo run -- tcpout:127.0.0.1:5760             # FMS on the Mac; CDU on http://localhost:8080
+cargo run -- replay:logs/fms-0001.tlog         # play a flight log back in real time
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # arm, takeoff, set modes
 docker compose run --rm build && docker compose up                 # SITL + FMS on the simulated Pi
 ./deploy.sh [HOST] [--config]                  # build and copy to the real Pi

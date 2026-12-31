@@ -82,6 +82,19 @@ The FMS's own messages come from component 191. Files are numbered rather than d
 the Pi has no clock of its own away from a network. A log that can't be written is reported, and
 the FMS flies on without it.
 
+### Replay
+
+```sh
+cargo run -- replay:logs/fms-0003.tlog
+```
+
+This plays a flight log back through the whole FMS (control loop, mission downloads, web CDU) in
+real time, instead of connecting to an aircraft. Change the code or `fms.toml` and replay the same
+flight to see what the FMS would have decided. The replaying FMS's commands go nowhere, the
+original FMS's messages in the log are left out, and no new log is written. The aircraft in the log
+doesn't react to the replay's commands, so a replay shows the decisions, not their effect. Logs
+from QGroundControl or MAVProxy can be replayed too.
+
 ## Code layout
 
 | File | Contents |
@@ -96,7 +109,8 @@ the FMS flies on without it.
 | `src/guided.rs` | Building the GUIDED `COMMAND_INT` messages |
 | `src/config.rs` | Settings from `fms.toml` |
 | `src/link.rs` | MAVLink receive with timeout handling |
-| `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file |
+| `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file, and a reader |
+| `src/replay.rs` | A connection that plays a `.tlog` back in real time |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
@@ -164,7 +178,8 @@ With the flight controller on the Pi's UART (match the board's baud rate):
 ./fms serial:/dev/serial0:921600 fms.toml
 ```
 
-Usage: `fms [ADDRESS] [SETTINGS_FILE]`. Without an address it listens on `udpin:0.0.0.0:14550`.
+Usage: `fms [ADDRESS] [SETTINGS_FILE]`. ADDRESS is a MAVLink address as above, or `replay:FILE`
+to play back a flight log. Without an address it listens on `udpin:0.0.0.0:14550`.
 Without a settings file it uses `./fms.toml` if present, else the defaults.
 
 ## Hardware
