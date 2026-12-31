@@ -17,6 +17,8 @@ pub struct Settings {
     pub max_bank_deg: f64,
     /// Where the web CDU listens, `address:port`.
     pub web_address: String,
+    /// Directory for the flight logs, relative to where the FMS is started. Empty: no log.
+    pub log_dir: String,
     /// The `[tuning]` table.
     pub tuning: Tuning,
 }
@@ -26,6 +28,7 @@ impl Default for Settings {
         Settings {
             max_bank_deg: 30.0,
             web_address: "0.0.0.0:8080".to_string(),
+            log_dir: "logs".to_string(),
             tuning: Tuning::default(),
         }
     }

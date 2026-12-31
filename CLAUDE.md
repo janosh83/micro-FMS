@@ -27,6 +27,9 @@ results. Add new test results there, not here.
 - The control loop's state (`Control`) is owned by the main thread only: no locks. Other threads talk
   to it over `mpsc` channels; the web CDU gets snapshots through a `watch` channel (`send_replace`,
   never blocks). `async` only in `web.rs`, in its own thread.
+- The flight log is a wrapper around the connection (`tlog::Logged`, implementing `MavConnection`):
+  everything sent or received through it is logged, so new code needs nothing extra. Logging
+  never stops the FMS: a failed write ends the log only.
 - The web CDU has view types of its own, so its JSON does not follow internal changes.
 - Settings errors stop the FMS before it connects. A broken `fms.toml` must never fly.
   A test keeps `fms.toml` equal to `Tuning::default()`.
@@ -69,7 +72,7 @@ results. Add new test results there, not here.
 Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threads, web CDU).
 Candidates next:
 
-- Flight log and replay (a trait for the message source), needed before real flights.
+- Replay of a flight log through `Control` (the log itself is done: `tlog.rs`).
 - `systemd` service on the Pi.
 - GCS failsafe check (see safety rules).
 - Closed-loop simulator in `cargo test`.

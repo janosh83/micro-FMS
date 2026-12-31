@@ -9,6 +9,10 @@ max_bank_deg = 30.0
 # computer is on; 127.0.0.1:8080 = only on this computer.
 web_address = "0.0.0.0:8080"
 
+# Flight logs (.tlog: every message to and from the aircraft), one numbered file per run, in this
+# directory relative to where the FMS is started. "" = no log.
+log_dir = "logs"
+
 [tuning]
 # How hard to steer back to the track: lookahead = this × groundspeed (at least 30 m).
 # Shorter overshoots, longer is sluggish.

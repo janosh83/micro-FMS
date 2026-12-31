@@ -13,6 +13,7 @@
 //!                                                      v
 //!                                            web CDU (async, tokio) ──> browser
 //! ```
+//! Every message through the connection, both ways, is written to the flight log (`tlog.rs`).
 //! They share only the connection (it locks reading and writing separately) and talk through
 //! channels: each value sent is moved to the receiving thread, so no data is shared.
 
@@ -24,6 +25,7 @@ mod link;
 mod lnav;
 mod mission;
 mod route;
+mod tlog;
 mod vnav;
 mod web;
 
@@ -76,6 +78,25 @@ fn load_settings(path: Option<&str>) -> Result<config::Settings> {
     Ok(settings)
 }
 
+/// Opens a new flight log, or none if `log_dir` is empty. A log that cannot be opened is
+/// reported, and the FMS flies without one.
+fn start_log(log_dir: &str) -> Option<tlog::Tlog<std::io::BufWriter<std::fs::File>>> {
+    if log_dir.is_empty() {
+        println!("No flight log (log_dir is empty)");
+        return None;
+    }
+    match tlog::create(Path::new(log_dir)) {
+        Ok((path, log)) => {
+            println!("Flight log: {}", path.display());
+            Some(log)
+        }
+        Err(e) => {
+            eprintln!("No flight log: cannot create one in {log_dir}: {e}");
+            None
+        }
+    }
+}
+
 /// Asks ArduPilot to send message `id` every `interval_us` microseconds.
 fn request_interval(
     connection: &impl MavConnection<MavMessage>,
@@ -118,7 +139,10 @@ fn run() -> Result<()> {
     // Started first, so the page answers (showing "no aircraft") while we wait for one.
     let (web_tx, web_rx) = tokio::sync::watch::channel(web::Snapshot::default());
     web::start(settings.web_address.clone(), web_rx);
-    let connection = mavlink::connect::<MavMessage>(&address)?;
+    let connection = tlog::Logged::new(
+        mavlink::connect::<MavMessage>(&address)?,
+        start_log(&settings.log_dir),
+    );
     println!("Waiting for aircraft on {address}");
 
     // ArduPilot is identified by a heartbeat from component 1.

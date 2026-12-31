@@ -64,6 +64,24 @@ gives the same data as JSON.
 
 It listens on every network by default. It accepts no input.
 
+### Flight log
+
+Every MAVLink message to and from the aircraft is written to a numbered `.tlog` file
+(`logs/fms-0001.tlog`, ...), a new one per run, in `log_dir` relative to where the FMS was started
+(`~/fms/logs` on the Pi). That's about 6 MB an hour. The format is the one QGroundControl and
+MAVProxy write: QGroundControl can replay it, MAVExplorer can plot it, and in Python:
+
+```python
+from pymavlink import mavutil
+log = mavutil.mavlink_connection("logs/fms-0001.tlog")
+while (msg := log.recv_match(type=["GLOBAL_POSITION_INT", "COMMAND_INT"])) is not None:
+    print(msg._timestamp, msg)
+```
+
+The FMS's own messages come from component 191. Files are numbered rather than dated because
+the Pi has no clock of its own away from a network. A log that can't be written is reported, and
+the FMS flies on without it.
+
 ## Code layout
 
 | File | Contents |
@@ -78,14 +96,15 @@ It listens on every network by default. It accepts no input.
 | `src/guided.rs` | Building the GUIDED `COMMAND_INT` messages |
 | `src/config.rs` | Settings from `fms.toml` |
 | `src/link.rs` | MAVLink receive with timeout handling |
+| `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
 
 ## Settings
 
-`fms.toml` holds the tuning (bank limits, lookahead, `GUIDED_P`, descent rate, minimum altitude,
-web address). Every key is documented in the file. Keys left out take the defaults, which are the
+`fms.toml` holds the tuning (bank limits, lookahead, `GUIDED_P`, descent rate, minimum altitude),
+the web address and the flight log directory. Every key is documented in the file. Keys left out take the defaults, which are the
 values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
 The FMS reads the file at startup, so restart it after a change.
 
