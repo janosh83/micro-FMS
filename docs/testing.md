@@ -1,0 +1,68 @@
+# Test results
+
+Flights in ArduPlane SITL (`ArduPlane-stable`, built-in plane model) at the Budkovice model
+airfield, airspeed about 22 m/s, unless noted. Errors are distances from the planned path.
+New results go at the end of their section. Note the date and the commit when adding them.
+
+## Lateral navigation (LNAV)
+
+**Square of 90° right turns.**
+
+- Calm: turns within 17-19 m outside the arc, legs within ~5 m, no overshoot.
+- Wind 7 m/s from 120° (`SIM_WIND_SPD` / `SIM_WIND_DIR`): worst turn (crosswind to downwind) was
+  46 m before the wind work, 23 m after it. Upwind turns ~12 m. Legs within 1-8 m.
+
+The remaining error is that the plane trails the arc on the outside. The SITL plane, commanded 30°,
+turned only as fast as a coordinated 25° bank (~80% of the ideal turn rate), and the FMS assumes
+the ideal. A real plane will differ, so calibrate in flight. Roll-in lag adds to it, and starting arcs
+1-2 s earlier would help. The load-factor limit was not the cause (`AIRSPEED_MIN` 10, airspeed 22).
+
+**Direct-to.** GUIDED selected while flying away from waypoint 1 (track 265°, waypoint at 107°):
+
+- Without an entry turn: swung 232 m off the direct leg.
+- With the entry turn (left 198°): within 16 m. A 96° entry turn: within 14 m.
+
+**Sharp corners.** Zig-zag, wind 4 m/s, turns planned for 26.7 m/s (R 200 m at 20°, 156 m at 25°).
+Gap from the end of the arc to the next leg, as predicted by the formula:
+
+| Corner | `sharp_turn_bank_deg = 20` (old behaviour) | `= 25` |
+|--------|------|------|
+| 135°   | 96 m  | 34 m  |
+| 150°   | 190 m | 117 m |
+| 177°   | 372 m | 298 m |
+
+## Hold
+
+Wind 7 m/s: orbit held within 21 m, groundspeed 15-30 m/s around it.
+
+## Vertical navigation (VNAV)
+
+Square at 80 / 120 / 60 / 60 / 100 m, wind 4 m/s:
+
+- Climbs and level-offs on time.
+- The 120 → 60 m descent starts at its top of descent and trails the path by ~10 m (ArduPlane's sink
+  limit): 70 m at the turn start, 60 m soon after.
+- No command refused. Lateral within 12-24 m apart from the direct-to leg.
+
+## Mission
+
+Triangle uploaded with takeoff and RTL items, flown with a LOITER interruption and a resume.
+
+## Threads and timing
+
+- Ticks 0.495-0.505 s apart.
+- Plan changed in flight (new upload, LOITER, GUIDED): resumed the old route at once, switched to the
+  new plan 160 ms later when the download arrived.
+- SITL container paused 4 s (`docker pause`): "No position for 2.1 s: not commanding", then
+  "Position back" on resume.
+
+## Web CDU
+
+Events every 0.5 s. During a 4 s SITL pause they kept coming with the position age growing. The log
+held the flight's events (entry turns, plan change, position lost and back).
+
+## Platforms
+
+- SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.
+- Real Pi Zero 2 W (Pi OS Lite 64-bit, trixie) against SITL on the Mac through an SSH tunnel.
+- Not yet run with a real flight controller.

@@ -1,0 +1,168 @@
+# micro-FMS
+
+A hobby flight management system (FMS) for an RC plane, written in Rust. It runs on a Raspberry Pi
+Zero 2 W in the plane and steers an ArduPilot flight controller over MAVLink. It flies the
+waypoints of ArduPilot's mission with its own lateral (LNAV) and vertical (VNAV) navigation.
+
+ArduPilot could fly the mission by itself in AUTO mode. Writing the FMS is the point of the project
+(and a way to learn Rust).
+
+Status: flown in ArduPlane SITL (software in the loop), on the Mac and on a real Pi Zero 2 W
+through an SSH tunnel. **Not yet flown with a real flight controller.**
+
+## How it works
+
+Three parties share the job:
+
+- **ArduPilot flies**: stabilization, altitude and speed control, failsafes, geofence, return to launch.
+- **The FMS decides where to go**: route, turns, wind correction, altitude profile, flight phases.
+  Its loop runs at 2 Hz.
+- **The pilot has the last word**: the RC transmitter's mode switch goes straight to ArduPilot.
+  The FMS commands only while ArduPilot is in GUIDED mode, and it never switches into GUIDED itself.
+
+The FMS sends course over ground, bank limit and altitude targets as `COMMAND_INT`
+(`MAV_CMD_GUIDED_CHANGE_HEADING`, `MAV_CMD_GUIDED_CHANGE_ALTITUDE`). It doesn't send plain
+waypoints (ArduPilot would then do the navigation) or attitude targets (too sensitive to latency
+on a 2 Hz link).
+
+If the FMS stops, ArduPlane keeps flying the last commanded course and altitude until the pilot
+changes mode.
+
+### The flight plan
+
+The plan lives in ArduPilot's mission:
+
+1. Draw it in QGroundControl's Plan view and upload it (USB at the field, or the telemetry radio,
+   also in flight). Save plans as `.plan` files on the computer.
+2. Switch to GUIDED with the transmitter. The FMS downloads the mission on every switch into GUIDED
+   and flies it.
+
+The FMS uses the `NAV_WAYPOINT` items in global frames and skips the rest (takeoff, RTL and so on).
+Altitudes are taken above home. The same mission can be flown in AUTO by ArduPilot alone, as a
+fallback and for comparison. No network to the Pi is needed.
+
+### Flight phases
+
+- **Standby**: no route yet, or not in control.
+- **Enroute**: on switching into GUIDED, a route already in progress is resumed. Otherwise the plane
+  turns from its current track onto a direct line to waypoint 1, then flies the legs. Corners are
+  flown as fly-by arcs started at the turn anticipation distance and planned for the full tailwind
+  of the turn.
+- **Hold**: after the last waypoint, a right-hand orbit tangent to the last leg, at the last
+  waypoint's altitude.
+
+VNAV climbs at once to the next waypoint's altitude. It descends on a path at a set sink rate
+(3 m/s), starting at the top of descent. It never commands lower than a minimum altitude (30 m).
+
+### Web CDU
+
+A read-only page served by the FMS, at `http://<pi address>:8080/` (`http://localhost:8080` when
+running on the Mac). It shows the route, active leg and turn, hold, the aircraft and its trail, the
+commanded course, phases and modes, wind, position age, and an event log. It is self-contained (no
+internet needed at the field) and updates twice a second by server-sent events. `GET /api/state`
+gives the same data as JSON.
+
+It listens on every network by default. It accepts no input.
+
+## Code layout
+
+| File | Contents |
+|------|----------|
+| `src/main.rs` | Startup, connection, threads (receive, mission download, control loop) |
+| `src/control.rs` | Control loop state: messages in, commands out, event log |
+| `src/fms.rs` | Flight phases (Standby / Enroute / Hold), engage, update |
+| `src/route.rs` | Route through the waypoints: active leg, turn arcs, tuning |
+| `src/lnav.rs` | Lateral navigation math: legs, arcs, orbits, turns, wind |
+| `src/vnav.rs` | Vertical navigation: altitude target, top of descent |
+| `src/mission.rs` | Mission download from ArduPilot and waypoint selection |
+| `src/guided.rs` | Building the GUIDED `COMMAND_INT` messages |
+| `src/config.rs` | Settings from `fms.toml` |
+| `src/link.rs` | MAVLink receive with timeout handling |
+| `src/web.rs`, `src/cdu.html` | Web CDU |
+
+The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
+
+## Settings
+
+`fms.toml` holds the tuning (bank limits, lookahead, `GUIDED_P`, descent rate, minimum altitude,
+web address). Every key is documented in the file. Keys left out take the defaults, which are the
+values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
+The FMS reads the file at startup, so restart it after a change.
+
+Set `heading_gain` to the aircraft's `GUIDED_P` parameter.
+
+## Development
+
+Requirements: Rust, and Docker for SITL and the Pi build (on the Mac this runs through Colima).
+
+```sh
+cargo test                     # unit tests
+cargo clippy
+
+docker compose up sitl         # ArduPlane SITL only, waiting on TCP 5760
+cargo run -- tcpout:127.0.0.1:5760      # FMS on the Mac against SITL
+docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # ground station: arm, takeoff, modes
+```
+
+QGroundControl can connect to TCP 5762 to upload missions.
+
+SITL starts at the Budkovice model airfield. Another start position:
+`HOME_LOCATION=lat,lon,alt,heading docker compose up`. Wind is set with the SITL parameters
+`SIM_WIND_SPD` and `SIM_WIND_DIR`.
+
+### Simulated Pi
+
+`docker/pi` is a Debian 13 trixie arm64 container with 512 MB and one CPU: same architecture and
+glibc as Raspberry Pi OS Lite 64-bit.
+
+```sh
+docker compose run --rm build  # compile for arm64 Linux (needs more memory than the Pi has)
+docker compose up              # SITL plus the FMS on the simulated Pi; CDU on http://localhost:8080
+docker compose run --rm pi bash
+```
+
+`docker compose up` doesn't recompile, so run the build first after a code change.
+
+### Real Pi
+
+```sh
+./deploy.sh [HOST] [--config]  # build and copy to ~/fms on the Pi (default host "fms")
+```
+
+`deploy.sh` copies `fms.toml` only if the Pi has none (tuning edited at the field is kept), or
+when given `--config`. Restart the FMS afterwards.
+
+Against SITL on the Mac, through an SSH tunnel:
+
+```sh
+ssh -R 5760:127.0.0.1:5760 fms
+cd fms && ./fms tcpout:127.0.0.1:5760 fms.toml
+```
+
+With the flight controller on the Pi's UART (match the board's baud rate):
+
+```sh
+./fms serial:/dev/serial0:921600 fms.toml
+```
+
+Usage: `fms [ADDRESS] [SETTINGS_FILE]`. Without an address it listens on `udpin:0.0.0.0:14550`.
+Without a settings file it uses `./fms.toml` if present, else the defaults.
+
+## Hardware
+
+- Raspberry Pi Zero 2 W, Raspberry Pi OS Lite 64-bit (trixie).
+- UART (TX, RX, ground) to a free TELEM port on the flight controller. Set that port's
+  `SERIALx_PROTOCOL = 2` (MAVLink 2).
+- Power the Pi from its own 5 V regulator, not from the flight controller.
+
+## Before flying
+
+1. Run the FMS on the Pi with the plane still simulated.
+2. Fly the plane with ArduPilot alone.
+3. Only then fly with the FMS, at a safe altitude and within sight, with geofence and return to
+   launch set up in ArduPilot.
+
+Check on the ground first that the FMS's own MAVLink traffic doesn't hide a lost ground station
+from ArduPilot's GCS failsafe.
+
+Test results so far are in [docs/testing.md](docs/testing.md).
