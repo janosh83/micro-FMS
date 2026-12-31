@@ -137,7 +137,11 @@ writing our own FMS is the point of the project.
   legs are long enough, or a different path for reversals (fly over, then turn back onto the leg).
 - `recv()` in `link.rs` retries on read timeouts: `mavlink` gives up after 100 ms on TCP and 1 ms on serial.
 - Runs against SITL in Docker, on the Mac and on the simulated Pi; checked with a takeoff in SITL.
-  **Not yet run** on a real board or a real Pi.
+  Real Pi Zero 2 W (Pi OS Lite 64-bit, trixie): reached as `ssh fms`, an alias in the Mac's `~/.ssh/config`
+  (address, user and a key of its own, `~/.ssh/id_ed25519_fms`). Runs against SITL on the Mac through an SSH
+  tunnel (`ssh -R 5760:127.0.0.1:5760 fms`, then `cd fms && ./fms tcpout:127.0.0.1:5760 fms.toml`).
+  `deploy.sh` builds and copies the binary (via a rename, so a running FMS is not disturbed); it copies
+  `fms.toml` only if the Pi has none, or with `--config`. **Not yet run** on a real board.
 - Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near, not exactly, 0,0.
 
 ## Roadmap
@@ -248,6 +252,7 @@ docker compose up sitl                         # SITL only; then run the FMS on 
 cargo run -- tcpout:127.0.0.1:5760
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # ground station to arm, takeoff, set modes
 docker compose run --rm pi bash                # shell on the simulated Pi
+./deploy.sh [HOST] [--config]                  # build for the Pi and copy it to ~/fms on the real Pi (default host "fms")
 ./fms serial:/dev/serial0:921600 fms.toml      # on the real Pi (binary built above); match the board's baud rate
 ```
 
