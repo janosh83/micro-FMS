@@ -114,6 +114,31 @@ Startup check of the failsafe settings (`params.rs`), SITL:
   gave "Failsafe: long action 1 (RTL), ..." on entering GUIDED. An unchanged result is not noted
   again (replay of an old log: one warning).
 
+## Teardrops in SITL
+
+2027-01-01, commit f70ab8e (branch `reversals`). A route from home along the runway heading (120°):
+WP1 1400 m out, back to WP2 300 m out (180° at WP1), WP3 1 km east (150° right at WP2), WP4 1 km
+towards 285° (165° left at WP3). Measured as in `sim.rs`: the FMS's printed leg and cross-track,
+paired with its course commands in the flight log for the positions.
+
+| Corner | Wind | In turn: off path | Extent | After: worst | Within 5 m from |
+|--------|------|-------------------|--------|--------------|-----------------|
+| 180° at WP1 | calm | 19 m | 434 m | 15 m | -103 m |
+| 150° at WP2 | calm | 19 m | 438 m | 16 m | -95 m |
+| 165° at WP3 | calm | 19 m | 439 m | 15 m | -107 m |
+| 180° at WP1 | 8 m/s from 300° (tail into it) | 49 m | 667 m | 5 m | -357 m |
+| 150° at WP2 | same | 21 m | 542 m | 22 m | -64 m |
+| 165° at WP3 | same | 67 m | 677 m | 5 m | -346 m |
+
+Calm matches the simulator (19-23 m, 415 m). The calm run flew at 30 m (the mission's altitudes
+went up in the wrong frame, the FMS's minimum altitude held it), the wind run at 80 m.
+
+In wind two teardrops trailed by 49 and 67 m, the simulator said ~30 m. In the 165° one: 34 m
+outside the out arc (right, 75°), then, with the outbound line nearly used up by that arc (about
+1 R of 1.7 R left, 6 s at 30 m/s), the back arc (left) began while the plane was still banked
+right. It swung 67 m outside at the fastest point of the turn, where the arc needs the full 25°.
+The simulator's roll model (a first-order lag, no roll rate limit) reverses bank too quickly.
+
 ## Platforms
 
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.

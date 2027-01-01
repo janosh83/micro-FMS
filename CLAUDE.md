@@ -77,8 +77,10 @@ results. Add new test results there, not here.
 ## Known weaknesses
 
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
-- Teardrops are large: in the simulator 415 m from the waypoint calm, 608 m with 8 m/s tailwind into
-  the corner. Mind the geofence and line of sight. Not flown in SITL yet. Planning calm teardrops
+- Teardrops are large: 435 m from the waypoint calm, 540-680 m with 8 m/s of wind in SITL. Mind the
+  geofence and line of sight. In that wind SITL trailed two of them by 49 and 67 m (calm: 19 m):
+  the out arc leaves little straight line, and the plane is still banked the other way when the
+  240° turn starts. The simulator has no roll rate limit and showed ~30 m. Planning calm teardrops
   at 25° too would save only ~40 m there, and the SITL-like plane (80% of the turn rate) trails
   them by 55-60 m instead of ~20 m; recheck once the real plane is calibrated.
   The CDU shows only the arc being flown, not the teardrop ahead.
@@ -93,7 +95,9 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Teardrops: fly them in SITL; the CDU drawing them.
+- Teardrops in wind: a roll rate limit in `sim.rs` (to reproduce SITL), then a longer straight
+  between the out arc and the turn back (a tighter out arc, or a minimum line length); the CDU
+  drawing them.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
