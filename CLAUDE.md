@@ -94,7 +94,6 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Merge `reversals` into main.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
