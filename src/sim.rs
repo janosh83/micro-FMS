@@ -6,7 +6,8 @@
 //!
 //! The plane, from ArduPlane 4.7.3's GUIDED code (`mode_guided.cpp`) and what SITL showed:
 //! - Bank command = `GUIDED_P` × course-over-ground error (P only: `GUIDED_I` and `_D` are 0),
-//!   capped by the bank limit sent with the course. The bank follows it with a first-order lag.
+//!   capped by the bank limit sent with the course. The bank follows it with a first-order lag,
+//!   at a limited roll rate (the airframe's: ArduPlane's `RLL2SRV_RMAX` is 0, no limit).
 //! - Turn rate `g tan(bank) / airspeed`, times `turn_efficiency`: SITL turned at about 80% of it.
 //! - Altitude approaches the target at most at the climb and sink limits (TECS).
 //! - Constant airspeed; the wind is known exactly (as if ArduPilot's estimate were perfect).
@@ -27,6 +28,8 @@ pub struct Model {
     /// Time constant of the bank following its command: the lag of the roll controller and the
     /// airframe together.
     pub roll_time_s: f64,
+    /// Fastest the bank can change, degrees per second: it makes reversing the bank slow.
+    pub roll_rate_max_dps: f64,
     /// Fraction of the coordinated turn rate actually flown.
     pub turn_efficiency: f64,
     /// Time constant of the altitude approaching its target, before the rate limits.
@@ -36,14 +39,18 @@ pub struct Model {
 }
 
 impl Default for Model {
-    /// Close to the SITL plane. With `roll_time_s` 1.2 the square in `tests` trails its calm 90°
-    /// turns by 19 m (SITL: 17-19 m) and its worst turn in wind by 21 m (SITL: 23 m, 7 m/s).
+    /// Close to the SITL plane, a little pessimistic. Roll time and rate limit were fitted to SITL
+    /// (`docs/testing.md`, "Simulator"): the reversal mission's teardrops in 8 m/s of wind trail by
+    /// 48/17/63 m (SITL 49/21/67 m); the square's worst turn in wind by 24 m (SITL 23 m, 7 m/s);
+    /// calm it trails by 22 m (SITL 17-19 m) and the teardrops by 22-28 m (SITL 19 m). Without
+    /// the rate limit the wind teardrops came out at 39/17/53 m.
     fn default() -> Self {
         Model {
             airspeed_mps: 22.0,
             heading_gain: 5000.0,
             max_bank_deg: 30.0,
-            roll_time_s: 1.2,
+            roll_time_s: 1.0,
+            roll_rate_max_dps: 11.0,
             turn_efficiency: 0.8,
             alt_time_s: 3.0,
             climb_max_mps: 5.0,
@@ -102,7 +109,17 @@ impl Plane {
             None => (0.0, self.alt_m),
         };
         // First-order lag, like `x += (target - x) * dt / tau` in a Python loop.
-        self.bank_deg += (bank_cmd - self.bank_deg) * (dt_s / model.roll_time_s).min(1.0);
+        // First-order lag, like `x += (target - x) * dt / tau` in a Python loop, at most at the
+        // roll rate limit, and never past the command.
+        let error = bank_cmd - self.bank_deg;
+        let rate =
+            (error / model.roll_time_s).clamp(-model.roll_rate_max_dps, model.roll_rate_max_dps);
+        let change = rate * dt_s;
+        self.bank_deg += if change.abs() > error.abs() {
+            error
+        } else {
+            change
+        };
         let turn_rate_rad =
             GRAVITY * self.bank_deg.to_radians().tan() / model.airspeed_mps * model.turn_efficiency;
         self.heading_deg = lnav::wrap_360(self.heading_deg + turn_rate_rad.to_degrees() * dt_s);
@@ -271,7 +288,7 @@ mod tests {
     fn the_square_is_flown_calm() {
         let samples = fly_square(Velocity::CALM);
         report("square, calm", &samples);
-        // Flown: hold at 141 s, 18.8 m enroute, 19.6 m in the hold.
+        // Flown: hold at 141.5 s, 22.1 m enroute, 19.9 m in the hold.
         check_square(&samples, 150.0, 25.0);
     }
 
@@ -279,7 +296,7 @@ mod tests {
     fn the_square_is_flown_in_wind() {
         let samples = fly_square(Velocity::wind_from(270.0, 8.0));
         report("square, 8 m/s from the west", &samples);
-        // Flown: hold at 151.5 s, 21.3 m enroute, 16.8 m in the hold.
+        // Flown: hold at 151.5 s, 23.8 m enroute, 16.4 m in the hold.
         check_square(&samples, 160.0, 28.0);
     }
 
@@ -327,10 +344,16 @@ mod tests {
         fms.set_plan(vec![corner, end]);
         let samples = fly(&mut fms, plane(wind), &Model::default(), 200.0);
 
-        // From the end of the turn onto leg 2 (corner → end) until the route is done.
+        measure_corner(&samples, 2, next)
+    }
+
+    /// How the turn onto leg number `leg` (as the FMS counts: the direct leg is 1), which is
+    /// `next`, was flown.
+    fn measure_corner(samples: &[Sample], leg: usize, next: Leg) -> Corner {
+        // From the end of the turn onto the leg until the next turn starts or the route ends.
         let after_turn: Vec<(f64, f64)> = samples
             .iter()
-            .filter(|s| s.leg == Some((2, false)))
+            .filter(|s| s.leg == Some((leg, false)))
             .map(|s| {
                 let g = next.guide(s.nav.position, 1.0);
                 (g.cross_track_m.abs(), next.length_m() - g.remaining_m)
@@ -344,7 +367,7 @@ mod tests {
         };
         let turning: Vec<&Sample> = samples
             .iter()
-            .filter(|s| s.leg == Some((2, true)))
+            .filter(|s| s.leg == Some((leg, true)))
             .collect();
         let turn_error_m = max_cross_track_m(turning.iter().copied());
         let extent_m = turning
@@ -369,17 +392,17 @@ mod tests {
         // (corner, wind, label, off the planned path in the turn, furthest from the waypoint,
         // worst off the next leg after the turn)
         let cases = [
-            (90.0, Velocity::CALM, "calm", 25.0, 150.0, 20.0),
-            (120.0, Velocity::CALM, "calm", 25.0, 260.0, 15.0),
+            (90.0, Velocity::CALM, "calm", 28.0, 150.0, 22.0),
+            (120.0, Velocity::CALM, "calm", 28.0, 260.0, 15.0),
             // A fly-by still, ending beside the next leg: the gap left below the teardrops.
-            (135.0, Velocity::CALM, "calm", 45.0, 260.0, 50.0),
-            (150.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
-            (165.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
-            (177.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
-            (180.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
+            (135.0, Velocity::CALM, "calm", 55.0, 260.0, 55.0),
+            (150.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
+            (165.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
+            (177.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
+            (180.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
             // Up to the sharp bank at the fastest point: trails more, 20% smaller than at 20°.
-            (150.0, tail, "8 m/s tail", 36.0, 650.0, 8.0),
-            (177.0, tail, "8 m/s tail", 36.0, 650.0, 8.0),
+            (150.0, tail, "8 m/s tail", 45.0, 650.0, 8.0),
+            (177.0, tail, "8 m/s tail", 45.0, 650.0, 8.0),
         ];
         println!("corner | wind       | in turn: off path, extent | after: worst, within 5 m from");
         for (change, wind, label, max_turn_m, max_extent_m, max_after_m) in cases {
@@ -409,6 +432,82 @@ mod tests {
                 "{case}: {:.0} m off the leg after",
                 c.worst_m
             );
+        }
+    }
+
+    /// The reversal mission flown in SITL (`docs/testing.md`, "Teardrops in SITL"), flown here
+    /// the same way, to compare with it: `cargo test sitl_route -- --nocapture`.
+    fn fly_sitl_route(wind: Velocity, model: &Model) -> Vec<Corner> {
+        let home = Point {
+            lat: 49.0804986,
+            lon: 16.3547408,
+        };
+        let at = |p: Point| Waypoint {
+            point: p,
+            alt_m: Some(80.0),
+        };
+        let wp1 = lnav::destination(home, 120.0, 1400.0);
+        let wp2 = lnav::destination(home, 120.0, 300.0);
+        let wp3 = lnav::destination(wp2, 90.0, 1000.0);
+        let wp4 = lnav::destination(wp3, 285.0, 1000.0);
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![at(wp1), at(wp2), at(wp3), at(wp4)]);
+        // Where SITL's plane was when GUIDED was selected, climbing out along the runway.
+        let start = Plane {
+            position: lnav::destination(home, 120.0, 250.0),
+            heading_deg: 120.0,
+            bank_deg: 0.0,
+            alt_m: 41.0,
+            wind,
+        };
+        let samples = fly(&mut fms, start, model, 480.0);
+        [(2, wp1, wp2), (3, wp2, wp3), (4, wp3, wp4)]
+            .into_iter()
+            .map(|(leg, from, to)| measure_corner(&samples, leg, Leg { from, to }))
+            .collect()
+    }
+
+    fn print_corners(label: &str, corners: &[Corner]) {
+        for (name, c) in ["180° at WP1", "150° at WP2", "165° at WP3"]
+            .iter()
+            .zip(corners)
+        {
+            println!(
+                "{name} {label:<6} | in turn {:4.0} m, extent {:4.0} m | after {:3.0} m, within 5 m from {}",
+                c.turn_error_m,
+                c.extent_m,
+                c.worst_m,
+                c.established_m
+                    .map_or("never".to_string(), |d| format!("{d:.0} m"))
+            );
+        }
+    }
+
+    /// The limits: as flown here when set, plus a margin. In wind this is the teardrops' known
+    /// weakness (SITL: 49/21/67 m off the planned path in the turn), to be improved.
+    #[test]
+    fn sitl_route_as_flown_in_sitl() {
+        let model = Model::default();
+        let calm = fly_sitl_route(Velocity::CALM, &model);
+        print_corners("calm", &calm);
+        let wind = fly_sitl_route(Velocity::wind_from(300.0, 8.0), &model);
+        print_corners("wind", &wind);
+        // (corners, off the planned path in the turn per corner, furthest from the waypoint)
+        let cases = [
+            ("calm", &calm, [32.0, 35.0, 32.0], 450.0),
+            ("wind", &wind, [56.0, 25.0, 72.0], 700.0),
+        ];
+        for (label, corners, max_turn_m, max_extent_m) in cases {
+            for (i, c) in corners.iter().enumerate() {
+                let case = format!("{label}, corner {}", i + 1);
+                assert!(c.established_m.is_some(), "{case}: never on the leg");
+                assert!(
+                    c.turn_error_m < max_turn_m[i],
+                    "{case}: {:.0} m off",
+                    c.turn_error_m
+                );
+                assert!(c.extent_m < max_extent_m, "{case}: {:.0} m out", c.extent_m);
+            }
         }
     }
 }

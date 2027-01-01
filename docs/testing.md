@@ -217,3 +217,19 @@ the full rate:
 
 In calm air 25° saves ~40 m but the SITL-like plane cannot keep up: it has no bank left.
 
+Roll rate limit, 2027-01-01. The teardrops in SITL's wind (above, "Teardrops in SITL") trailed
+more than the simulator said: it reversed bank too quickly. `sitl_route_as_flown_in_sitl` flies
+the same mission and wind. Sweep of roll time constant and rate limit (off the planned path, m):
+
+| Roll time, rate limit | Square calm | Square wind | Teardrops calm | Teardrops wind |
+|-----------------------|-------------|-------------|----------------|----------------|
+| 1.2 s, none (before) | 18.8 | 21.3 | 18/23/23 | 39/17/53 |
+| 0.6 s, 12°/s | 17.4 | 20.0 | 17/17/19 | 42/15/45 |
+| 0.8 s, 12°/s | 20.6 | 20.2 | 18/21/22 | 44/17/54 |
+| **1.0 s, 11°/s** (chosen) | 22.1 | 23.8 | 22/28/23 | 48/17/63 |
+| SITL | 17-19 | 23 (7 m/s) | 19/19/19 | 49/21/67 |
+
+No setting matches everything; the chosen one matches the wind teardrops and errs a few meters
+pessimistic in calm air. Furthest from the waypoint in wind: 612/539/638 m (SITL 667/542/677 m).
+The limits of the simulator tests were reset to the new values plus a margin.
+
