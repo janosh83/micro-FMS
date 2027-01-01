@@ -118,7 +118,7 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/replay.rs` | A connection that plays a `.tlog` back at the clock's pace |
 | `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
-| `tools/gcs_failsafe.py` | SITL test: the GCS failsafe still works with the FMS connected |
+| `tools/failsafe_test.py` | SITL test: the GCS and RC failsafes still work with the FMS steering |
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
 
@@ -206,14 +206,16 @@ Without a settings file it uses `./fms.toml` if present, else the defaults.
 ArduPilot settings to check, because the defaults do nothing in GUIDED:
 
 - `FS_LONG_ACTN = 1`: return to launch on a long failsafe. The default 0 means "continue", so
-  in GUIDED the plane would go on following the FMS after losing the RC link or the ground station.
+  in GUIDED the plane would go on following the FMS after losing the RC link or the ground station
+  (seen in SITL: RC lost, still GUIDED 30 s later).
 - `FS_GCS_ENABL = 1` if a ground station is used in flight (it is off by default).
 - `MAV_GCS_SYSID` = the ground station's ID (255 for QGroundControl), with `MAV_GCS_SYSID_HI`
   not covering 1. The FMS sends as system 1, so it then can't count as the ground station:
   tested in SITL, the failsafe still switched to RTL with the FMS connected and steering.
 - `THR_FAILSAFE = 1` (the default): a lost RC link is detected and acted on.
 
-The FMS reads these when it connects and prints a summary line, plus a `WARNING:` for
+The FMS reads these when it connects and on every switch into GUIDED. It prints a summary line
+(again only if something changed), plus a `WARNING:` for
 `FS_LONG_ACTN = 0`, `THR_FAILSAFE` 0 or 2, or ground station IDs that include its own. They
 appear in the CDU's event log too. It only warns: it flies whatever the settings. Older
 firmware calls `MAV_GCS_SYSID` `SYSID_MYGCS`, which is read instead.

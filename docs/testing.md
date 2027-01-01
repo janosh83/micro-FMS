@@ -81,7 +81,7 @@ Hence the limit of 100x.
 
 ## GCS failsafe
 
-2026-12-31, ArduPlane 4.7.3 SITL. The FMS on 5760, steering in GUIDED. `tools/gcs_failsafe.py`, a ground station
+2026-12-31, ArduPlane 4.7.3 SITL. The FMS on 5760, steering in GUIDED. `tools/failsafe_test.py gcs`, a ground station
 (system 255) on 5762, set `FS_GCS_ENABL = 1` and `FS_LONG_ACTN = 1`, took off, selected GUIDED,
 then stopped its heartbeats:
 
@@ -92,6 +92,16 @@ then stopped its heartbeats:
 
 So the FMS's traffic (system 1, component 191, no heartbeats) does not hide a lost ground station.
 
+RC link lost (`tools/failsafe_test.py rc`, `SIM_RC_FAIL = 1`) in GUIDED at ~45 m, FMS steering:
+
+| `FS_LONG_ACTN` | ArduPlane | FMS |
+|----------------|-----------|-----|
+| 0 (default) | "RC Short Failsafe On" after 1 s, "RC Long Failsafe On: switched to Guided" after 5 s: stayed GUIDED | steered on, still GUIDED 30 s later |
+| 1 | RTL 5.2 s after the loss | "Not GUIDED: FMS only watches" |
+
+With the default, losing RC does not take control from the FMS. RC back: "RC Long Failsafe
+Cleared", the mode unchanged.
+
 Startup check of the failsafe settings (`params.rs`), SITL:
 
 - Defaults: "Failsafe: long action 0 (continue), RC failsafe 1 (on), GCS failsafe 0 (off),
@@ -100,6 +110,9 @@ Startup check of the failsafe settings (`params.rs`), SITL:
 - `SYSID_MYGCS` (the pre-4.7 name) asked of 4.7.3: `PARAM_ERROR`, error 1 (does not exist).
 - Replays at 50x: an older log without parameter replies gives "failsafe settings not checked";
   a new one replays the check as it ran.
+- Checked again on GUIDED: `FS_LONG_ACTN` set to 1 after the FMS connected (warning at startup)
+  gave "Failsafe: long action 1 (RTL), ..." on entering GUIDED. An unchanged result is not noted
+  again (replay of an old log: one warning).
 
 ## Platforms
 

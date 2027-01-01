@@ -149,7 +149,9 @@ altitude and within sight.
 
 Apple Silicon Mac. Rust runs natively; Docker runs through Colima (VM set to 4 CPUs, 6 GB).
 
-- SITL keeps its parameters between runs. `RTL_AUTOLAND = 1` is set there: the stored mission has a
+- SITL keeps its parameters and mission between runs, inside the container: `docker compose restart
+  sitl` keeps them, `up --force-recreate` or `down` loses them (the mission can be re-uploaded from a
+  flight log's `MISSION_ITEM_INT`s). `RTL_AUTOLAND = 1` is set there: the stored mission has a
   DO_LAND_START, and ArduPlane refuses to arm without it. A `pymavlink` script run in the `sitl`
   container (`docker exec`) can act as the pilot: mode TAKEOFF, arm, then GUIDED.
 - Docker (Colima) mounts only the home directory: a `-v` volume from `/tmp` or the scratchpad arrives as an

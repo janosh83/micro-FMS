@@ -74,6 +74,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     log: VecDeque<web::LogEntry>,
     /// Number of the next event, so the page can tell new ones from ones it has shown.
     next_seq: u64,
+    /// The last failsafe check's result, so an unchanged one is not noted again.
+    last_failsafe: Option<std::result::Result<params::Failsafe, String>>,
 }
 
 impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
@@ -102,6 +104,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             position_lost: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
             next_seq: 0,
+            last_failsafe: None,
         }
     }
 
@@ -133,10 +136,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Event::Message(header, message) => self.on_message(header, message, now),
             Event::Mission(Ok(plan)) => self.on_plan(plan, now),
             Event::Mission(Err(e)) => self.note(format!("Mission download failed: {e}")),
-            Event::Failsafe(Ok(failsafe)) => self.on_failsafe(&failsafe),
-            Event::Failsafe(Err(e)) => self.note(format!(
-                "WARNING: failsafe settings not checked, could not read them: {e}"
-            )),
+            Event::Failsafe(result) => self.on_failsafe(result),
             Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
         }
         Ok(())
@@ -160,14 +160,27 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
-    /// The failsafe check's result. The FMS only warns; flying with them is the pilot's call.
-    fn on_failsafe(&mut self, failsafe: &params::Failsafe) {
-        // The FMS sends with the aircraft's own system ID.
-        let check = params::check(failsafe, self.target_system);
-        self.note(check.summary);
-        for warning in check.warnings {
-            self.note(format!("WARNING: {warning}"));
+    /// The failsafe check's result, noted unless it is the same as last time. The FMS only
+    /// warns; flying with the settings is the pilot's call.
+    fn on_failsafe(&mut self, result: std::result::Result<params::Failsafe, String>) {
+        // `as_ref` compares without moving `result`: `Option<&T>` against `Option<&T>`.
+        if self.last_failsafe.as_ref() == Some(&result) {
+            return;
         }
+        match &result {
+            Ok(failsafe) => {
+                // The FMS sends with the aircraft's own system ID.
+                let check = params::check(failsafe, self.target_system);
+                self.note(check.summary);
+                for warning in check.warnings {
+                    self.note(format!("WARNING: {warning}"));
+                }
+            }
+            Err(e) => self.note(format!(
+                "WARNING: failsafe settings not checked, could not read them: {e}"
+            )),
+        }
+        self.last_failsafe = Some(result);
     }
 
     fn on_message(&mut self, header: MavHeader, message: MavMessage, now: Instant) {
@@ -186,9 +199,11 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 self.note("GUIDED: FMS is steering");
                 // Steer at once with the plan we have: the mode change cleared ArduPlane's
                 // targets. The pilot may have uploaded a new plan meanwhile, so fetch it too;
-                // if it differs, `on_plan` switches to it.
+                // if it differs, `on_plan` switches to it. The failsafe settings may have
+                // changed as well: checked again, noted if they did.
                 self.engage(now);
                 self.request_download();
+                self.request_failsafe_check();
             }
             MavMessage::COMMAND_ACK(ack)
                 if matches!(

@@ -1,24 +1,37 @@
-"""GCS failsafe test in SITL: does the FMS's traffic hide a lost ground station?
+"""Failsafe tests in SITL with the FMS steering: does ArduPlane still leave GUIDED?
 
-Acts as the ground station (system 255 on SERIAL1, port 5762) and as the pilot. It turns the GCS
-failsafe on with RTL, takes off, selects GUIDED, then stops its heartbeats and reports when
-ArduPlane leaves GUIDED. The FMS must be connected on SERIAL0 (5760). The two failsafe parameters
-are set back at the end: SITL keeps parameters between runs.
+    gcs [ACTION]   the ground station's heartbeats stop
+    rc [ACTION]    the RC link is lost (SIM_RC_FAIL = 1, no pulses)
+
+ACTION is FS_LONG_ACTN for the test, default 1 (RTL); 0 (continue) shows what the default does.
+The script is the ground station (system 255 on SERIAL1, port 5762) and the pilot: it turns on the
+GCS failsafe (gcs), takes off, selects GUIDED, causes the failure, reports what the mode does, then
+ends it. The FMS must be connected on SERIAL0 (5760). Parameters are set back at the end: SITL
+keeps them between runs.
 
     docker compose up -d sitl
-    cargo run -- tcpout:127.0.0.1:5760                                   # in another terminal
-    docker compose exec -T sitl python3 - < tools/gcs_failsafe.py
+    cargo run -- tcpout:127.0.0.1:5760                                  # in another terminal
+    docker compose exec -T sitl python3 - rc < tools/failsafe_test.py
+    docker compose exec -T sitl python3 - rc 0 < tools/failsafe_test.py
 
-Expected: "GCS Failsafe On: switched to RTL" about FS_LONG_TIMEOUT (5 s) after the heartbeats stop.
-Results are in docs/testing.md.
+Expected with ACTION 1: RTL about FS_LONG_TIMEOUT (5 s) after the failure. Results are in
+docs/testing.md.
 """
+import sys
 import threading
 import time
 
 from pymavlink import mavutil
 
-GUIDED, RTL, TAKEOFF = 15, 11, 13
-MODES = {0: "MANUAL", 5: "FBWA", 10: "AUTO", 11: "RTL", 12: "LOITER", 13: "TAKEOFF", 15: "GUIDED"}
+GUIDED, TAKEOFF = 15, 13
+MODES = {0: "MANUAL", 5: "FBWA", 10: "AUTO", 11: "RTL", 12: "LOITER", 13: "TAKEOFF", 15: "GUIDED",
+         1: "CIRCLE"}
+WATCH_S = 30
+
+test = sys.argv[1] if len(sys.argv) > 1 else ""
+if test not in ("gcs", "rc"):
+    sys.exit("usage: failsafe_test.py gcs|rc [FS_LONG_ACTN]")
+long_action = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 
 m = mavutil.mavlink_connection("tcp:127.0.0.1:5762", source_system=255, source_component=190)
 m.wait_heartbeat()
@@ -58,7 +71,7 @@ def pump(seconds):
                 log(f"mode {MODES.get(msg.custom_mode, msg.custom_mode)}")
         elif kind == "GLOBAL_POSITION_INT":
             state["alt"] = msg.relative_alt / 1000
-        elif kind == "STATUSTEXT":
+        elif kind == "STATUSTEXT" and "EKF" not in msg.text:
             log(f"text: {msg.text}")
 
 
@@ -75,20 +88,31 @@ def get_param(name):
 def set_param(name, value):
     m.mav.param_set_send(1, 1, name.encode(), value, mavutil.mavlink.MAV_PARAM_TYPE_REAL32)
     time.sleep(0.3)
-    got = get_param(name)
-    log(f"{name} = {got:g}")
+    log(f"{name} = {get_param(name):g}")
 
 
 def set_mode(mode):
     m.mav.command_long_send(1, 1, mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0, 1, mode, 0, 0, 0, 0, 0)
 
 
-names = ["FS_GCS_ENABL", "FS_LONG_ACTN", "FS_LONG_TIMEOUT", "MAV_GCS_SYSID", "MAV_GCS_SYSID_HI"]
+def fail(on):
+    if test == "gcs":
+        if on:
+            beating.clear()
+        else:
+            beating.set()
+    else:
+        set_param("SIM_RC_FAIL", 1 if on else 0)
+
+
+names = ["FS_GCS_ENABL", "FS_LONG_ACTN", "FS_SHORT_ACTN", "FS_LONG_TIMEOUT", "THR_FAILSAFE",
+         "SIM_RC_FAIL"]
 saved = {n: get_param(n) for n in names}
 log(f"before: {saved}")
 try:
-    set_param("FS_GCS_ENABL", 1)
-    set_param("FS_LONG_ACTN", 1)
+    if test == "gcs":
+        set_param("FS_GCS_ENABL", 1)
+    set_param("FS_LONG_ACTN", long_action)
     m.mav.request_data_stream_send(1, 1, mavutil.mavlink.MAV_DATA_STREAM_POSITION, 4, 1)
 
     set_mode(TAKEOFF)
@@ -106,18 +130,21 @@ try:
     if state["mode"] != GUIDED:
         raise RuntimeError("not in GUIDED: test void")
 
-    log(">>> GCS heartbeats stop (FMS still connected and steering)")
-    beating.clear()
+    what = "GCS heartbeats stop" if test == "gcs" else "RC link lost"
+    log(f">>> {what} (FMS still connected and steering)")
+    fail(True)
     lost_at = time.time()
-    while state["mode"] == GUIDED and time.time() - lost_at < 30:
+    while state["mode"] == GUIDED and time.time() - lost_at < WATCH_S:
         pump(0.5)
-    log(f">>> left GUIDED {time.time() - lost_at:.1f} s after the last GCS heartbeat"
-        if state["mode"] != GUIDED else ">>> still GUIDED after 30 s: FMS traffic kept the failsafe away")
-    pump(5)
-    log(">>> GCS heartbeats resume")
-    beating.set()
+    if state["mode"] != GUIDED:
+        log(f">>> left GUIDED {time.time() - lost_at:.1f} s after the failure")
+        pump(5)
+    else:
+        log(f">>> still GUIDED {WATCH_S} s after the failure: the FMS keeps steering")
+    log(">>> failure ends")
+    fail(False)
     pump(10)
 finally:
     beating.set()
-    for n in ["FS_GCS_ENABL", "FS_LONG_ACTN"]:
+    for n in ["FS_GCS_ENABL", "FS_LONG_ACTN", "SIM_RC_FAIL"]:
         set_param(n, saved[n])
