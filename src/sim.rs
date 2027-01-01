@@ -13,7 +13,7 @@
 //!
 //! It is a model, not ArduPlane: check anything that matters in SITL too.
 
-use crate::fms::{Fms, Nav, Output};
+use crate::fms::{Fms, Nav, Output, Phase};
 use crate::lnav::{self, GRAVITY, Point, Velocity};
 
 /// How the simulated plane responds.
@@ -124,6 +124,9 @@ pub struct Sample {
     pub nav: Nav,
     pub bank_deg: f64,
     pub phase: &'static str,
+    /// The active leg while enroute, counted from 1 as the FMS shows it (the direct leg to
+    /// waypoint 1 is leg 1), and whether the turn onto it is being flown.
+    pub leg: Option<(usize, bool)>,
     pub output: Option<Output>,
 }
 
@@ -145,6 +148,10 @@ pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> V
             nav,
             bank_deg: plane.bank_deg,
             phase: fms.phase().name(),
+            leg: match fms.phase() {
+                Phase::Enroute { route, .. } => Some((route.leg_number(), route.is_turning())),
+                _ => None,
+            },
             output,
         });
         for _ in 0..STEPS_PER_TICK {
@@ -166,6 +173,7 @@ pub fn max_cross_track_m<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lnav::Leg;
     use crate::route::{Tuning, Waypoint};
 
     const HOME: Point = Point {
@@ -290,5 +298,82 @@ mod tests {
         // Back on the route's line (east of home = 0) and heading north by the end.
         let last = samples.last().unwrap();
         assert!(lnav::course_change_deg(last.nav.ground.track_deg(), 0.0).abs() < 5.0);
+    }
+
+    /// How a corner of `change_deg` is flown: after the turn, the furthest the plane gets from the
+    /// next leg, and how far along that leg (from the waypoint) it is before it stays within 5 m.
+    /// Measured on the leg's own line, whatever the FMS planned.
+    struct Corner {
+        worst_m: f64,
+        established_m: Option<f64>,
+    }
+
+    /// Flies north 1500 m to the corner waypoint, then 1500 m on a leg turned by `change_deg`
+    /// (positive = right), in `wind`.
+    fn fly_corner(change_deg: f64, wind: Velocity) -> Corner {
+        let corner = wp(0.0, 1500.0, 50.0);
+        let end = Waypoint {
+            point: lnav::destination(corner.point, change_deg, 1500.0),
+            alt_m: Some(50.0),
+        };
+        let next = Leg {
+            from: corner.point,
+            to: end.point,
+        };
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![corner, end]);
+        let samples = fly(&mut fms, plane(wind), &Model::default(), 200.0);
+
+        // From the end of the turn onto leg 2 (corner → end) until the route is done.
+        let after_turn: Vec<(f64, f64)> = samples
+            .iter()
+            .filter(|s| s.leg == Some((2, false)))
+            .map(|s| {
+                let g = next.guide(s.nav.position, 1.0);
+                (g.cross_track_m.abs(), next.length_m() - g.remaining_m)
+            })
+            .collect();
+        let worst_m = after_turn.iter().map(|&(xt, _)| xt).fold(0.0, f64::max);
+        // The last sample more than 5 m off, and where along the leg that was.
+        let established_m = match after_turn.iter().rposition(|&(xt, _)| xt > 5.0) {
+            None => after_turn.first().map(|&(_, along)| along),
+            Some(i) => after_turn.get(i + 1).map(|&(_, along)| along),
+        };
+        Corner {
+            worst_m,
+            established_m,
+        }
+    }
+
+    /// Where reversals stand: prints a table (`cargo test reversal -- --nocapture`). Only checks
+    /// that every corner ends on its leg: how far off it gets is the known weakness being worked on.
+    #[test]
+    fn reversal_corners_today() {
+        let cases = [
+            (90.0, Velocity::CALM, "calm"),
+            (120.0, Velocity::CALM, "calm"),
+            (135.0, Velocity::CALM, "calm"),
+            (150.0, Velocity::CALM, "calm"),
+            (165.0, Velocity::CALM, "calm"),
+            (177.0, Velocity::CALM, "calm"),
+            (180.0, Velocity::CALM, "calm"),
+            // Wind from the south: a tailwind into the corner, a headwind after it.
+            (150.0, Velocity::wind_from(180.0, 8.0), "8 m/s tail"),
+            (177.0, Velocity::wind_from(180.0, 8.0), "8 m/s tail"),
+        ];
+        println!("corner | wind       | worst after turn | established after");
+        for (change, wind, label) in cases {
+            let c = fly_corner(change, wind);
+            println!(
+                "{change:5.0}° | {label:<10} | {:12.0} m   | {}",
+                c.worst_m,
+                c.established_m
+                    .map_or("never".to_string(), |d| format!("{d:.0} m"))
+            );
+            assert!(
+                c.established_m.is_some(),
+                "{change}° {label}: never on the leg"
+            );
+        }
     }
 }

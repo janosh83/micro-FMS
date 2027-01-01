@@ -136,3 +136,23 @@ constant was chosen to match SITL:
 SITL: 17-19 m calm, 23 m worst with 7 m/s. With 1.2 s, the fly-away entry turn (about 180°)
 trails by 16.2 m (SITL, 198°: 16 m). The hold in wind is held better than in SITL (16.8 m, SITL
 21 m). Planning arcs at 35° instead of 20° made three of the four simulator tests fail.
+
+Corners and reversals (`reversal_corners_today`), 2027-01-01: north 1500 m, then a leg turned by
+the corner angle. Measured on the next leg's own line after the turn: the furthest off, and how far
+along it the plane is before it stays within 5 m.
+
+| Corner | Wind | Worst after the turn | Within 5 m after |
+|--------|------|----------------------|------------------|
+| 90°  | calm | 14 m  | 392 m |
+| 120° | calm | 9 m   | 482 m |
+| 135° | calm | 42 m  | 544 m |
+| 150° | calm | 100 m | 637 m |
+| 165° | calm | 160 m | 671 m |
+| 177° | calm | 207 m | 693 m |
+| 180° | calm | 220 m | 685 m |
+| 150° | 8 m/s tail into the corner | 153 m | 661 m |
+| 177° | 8 m/s tail into the corner | 373 m | 719 m |
+
+The gap formula of `lnav::turn_arc` gives 80 m at 150° and 199 m at 177° (22 m/s, sharp bank 25°);
+the trailing on arcs adds the rest.
+
