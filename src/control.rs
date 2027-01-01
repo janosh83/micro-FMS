@@ -370,8 +370,11 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     /// Hands the web CDU a fresh snapshot. `send_replace` never blocks and works without a
     /// receiver, so the web server can neither slow down nor stop the control loop.
     fn publish(&self, output: Option<Output>, now: Instant) {
-        let mut snapshot =
-            Snapshot::of_fms(&self.fms, phase_label(self.fms.phase()).trim().to_string());
+        let mut snapshot = Snapshot::of_fms(
+            &self.fms,
+            phase_label(self.fms.phase()).trim().to_string(),
+            self.nav.map(|(nav, _)| nav),
+        );
         snapshot.guided = self.guided;
         snapshot.aircraft = self.nav.map(|(nav, at)| web::Aircraft {
             lat: nav.position.lat,

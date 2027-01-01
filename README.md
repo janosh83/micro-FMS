@@ -60,8 +60,9 @@ VNAV climbs at once to the next waypoint's altitude. It descends on a path at a 
 ### Web CDU
 
 A read-only page served by the FMS, at `http://<pi address>:8080/` (`http://localhost:8080` when
-running on the Mac). It shows the route, active leg and turn, hold, the aircraft and its trail, the
-commanded course, phases and modes, wind, position age, and an event log. It is self-contained (no
+running on the Mac). It shows the route, the active leg and what is left of the turn onto it (a
+teardrop's arcs and line too), the next turn dashed as planned for the current wind, the hold, the
+aircraft and its trail, the commanded course, phases and modes, wind, position age, and an event log. It is self-contained (no
 internet needed at the field) and updates twice a second by server-sent events. `GET /api/state`
 gives the same data as JSON.
 

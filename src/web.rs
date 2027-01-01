@@ -9,8 +9,9 @@
 //!
 //! If the server cannot start (say, the port is taken) it says so, and the FMS flies on.
 
-use crate::fms::{Fms, Phase};
+use crate::fms::{Fms, Nav, Phase};
 use crate::lnav::{self, Arc, Guidance, Orbit, Point, Velocity};
+use crate::route::Segment;
 use crate::vnav;
 use axum::Router;
 use axum::extract::State;
@@ -105,7 +106,26 @@ pub struct RouteView {
     pub points: Vec<LatLon>,
     /// Index in `points` where the active leg starts.
     pub active_leg: usize,
-    pub turn: Option<ArcView>,
+    /// What is left of the turn being flown onto the active leg, in order.
+    pub turn: Vec<TurnPart>,
+    /// The turn from the active leg onto the next, as planned now; empty while turning.
+    pub turn_ahead: Vec<TurnPart>,
+}
+
+/// A piece of a turn: one arc for a fly-by, arc, line and arc for a teardrop. `tag = "kind"`
+/// puts the variant's name into the object, so the page gets `{"kind": "arc", "center": ...}`
+/// or `{"kind": "line", "from": ..., "to": ...}`.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum TurnPart {
+    Arc(ArcView),
+    Line(LineView),
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LineView {
+    pub from: LatLon,
+    pub to: LatLon,
 }
 
 /// An arc as the page draws it: bearings clockwise from north, as seen from the centre.
@@ -142,6 +162,18 @@ impl From<Arc> for ArcView {
             radius_m: a.radius_m,
             start_bearing_deg: a.start_bearing_deg,
             sweep_deg: a.sweep_deg,
+        }
+    }
+}
+
+impl From<&Segment> for TurnPart {
+    fn from(s: &Segment) -> Self {
+        match *s {
+            Segment::Arc(a) => TurnPart::Arc(a.into()),
+            Segment::Line(leg) => TurnPart::Line(LineView {
+                from: leg.from.into(),
+                to: leg.to.into(),
+            }),
         }
     }
 }
@@ -185,8 +217,9 @@ impl Wind {
 }
 
 impl Snapshot {
-    /// The plan, route and hold as the FMS has them; the caller fills in the rest.
-    pub fn of_fms(fms: &Fms, phase_label: String) -> Self {
+    /// The plan, route and hold as the FMS has them; the caller fills in the rest. `nav`, the
+    /// latest position, plans the turn ahead; without it none is shown.
+    pub fn of_fms(fms: &Fms, phase_label: String, nav: Option<Nav>) -> Self {
         let plan = fms
             .plan()
             .iter()
@@ -202,7 +235,11 @@ impl Snapshot {
                 Some(RouteView {
                     points: route.points().iter().map(|&p| p.into()).collect(),
                     active_leg: route.active_leg(),
-                    turn: route.turn().map(ArcView::from),
+                    turn: route.turn().iter().map(TurnPart::from).collect(),
+                    turn_ahead: nav.map_or(Vec::new(), |n| {
+                        let ahead = route.turn_ahead(n.ground, n.wind);
+                        ahead.iter().map(TurnPart::from).collect()
+                    }),
                 }),
                 None,
             ),
@@ -305,7 +342,7 @@ mod tests {
             alt_m: Some(80.0),
         };
         fms.set_plan(vec![wp(49.01), wp(49.02)]);
-        let s = Snapshot::of_fms(&fms, "STANDBY".to_string());
+        let s = Snapshot::of_fms(&fms, "STANDBY".to_string(), None);
         assert_eq!(s.plan.len(), 2);
         assert!(s.route.is_none());
 
@@ -319,10 +356,54 @@ mod tests {
             alt_m: 50.0,
         };
         fms.engage(Some(nav));
-        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string()).route.unwrap();
+        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string(), Some(nav))
+            .route
+            .unwrap();
         // The start of the direct leg, then both waypoints.
         assert_eq!(route.points.len(), 3);
         assert_eq!(route.active_leg, 0);
+        // Flying north straight at the first waypoint: no entry turn, and none after it, since
+        // the last leg goes north too.
+        assert!(route.turn.is_empty());
+        assert_eq!(route.turn_ahead.len(), 1, "a fly-by of 0°, one arc");
+    }
+
+    #[test]
+    fn snapshot_shows_a_teardrop_ahead() {
+        let mut fms = Fms::new(Tuning::default());
+        let wp = |lat| Waypoint {
+            point: Point { lat, lon: 16.0 },
+            alt_m: Some(80.0),
+        };
+        // North to the first waypoint, then back south: a reversal.
+        fms.set_plan(vec![wp(49.02), wp(49.01)]);
+        let nav = crate::fms::Nav {
+            position: Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+            ground: Velocity::towards(0.0, 20.0),
+            wind: Velocity::CALM,
+            alt_m: 50.0,
+        };
+        fms.engage(Some(nav));
+        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string(), Some(nav))
+            .route
+            .unwrap();
+        let kinds: Vec<&str> = route
+            .turn_ahead
+            .iter()
+            .map(|p| match p {
+                TurnPart::Arc(_) => "arc",
+                TurnPart::Line(_) => "line",
+            })
+            .collect();
+        assert_eq!(kinds, ["arc", "line", "arc"]);
+        // Without a position there is nothing to plan it for.
+        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string(), None)
+            .route
+            .unwrap();
+        assert!(route.turn_ahead.is_empty());
     }
 
     #[test]

@@ -77,7 +77,7 @@ const TEARDROP_FROM_DEG: f64 = 150.0;
 /// A piece of a turn onto a leg. A fly-by or entry turn is one arc; a teardrop is an arc, its
 /// outbound line and its turn back.
 #[derive(Debug, Clone, Copy)]
-enum Segment {
+pub enum Segment {
     Arc(Arc),
     Line(Leg),
 }
@@ -123,12 +123,22 @@ impl Route {
         self.active
     }
 
-    /// The arc being flown onto the active leg, if any. `None` on a teardrop's outbound line.
-    pub fn turn(&self) -> Option<Arc> {
-        match self.turn.first() {
-            Some(Segment::Arc(arc)) => Some(*arc),
-            _ => None,
+    /// What is left of the turn onto the active leg, the segment being flown first; empty when
+    /// flying the leg itself. A slice (`&[T]`) borrows part of the `Vec` without copying it,
+    /// like a read-only view of a Python list.
+    pub fn turn(&self) -> &[Segment] {
+        &self.turn
+    }
+
+    /// The turn from the active leg onto the next, as it would be planned now, for display.
+    /// Empty while a turn is under way or on the last leg. The wind changes it a little until
+    /// it starts, when it is planned for good.
+    pub fn turn_ahead(&self, ground: Velocity, wind: Velocity) -> Vec<Segment> {
+        if self.is_turning() {
+            return Vec::new();
         }
+        self.turn_after(self.active, ground, wind)
+            .map_or(Vec::new(), |(segments, _)| segments)
     }
 
     /// Leg number, counted from 1 for display. Past the end it equals the number of legs + 1.

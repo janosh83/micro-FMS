@@ -53,7 +53,7 @@
   <div id="banner"></div>
   <div class="legend">
     <div><span class="sw" style="background:var(--magenta)"></span>active leg / turn</div>
-    <div><span class="sw" style="background:var(--text)"></span>route</div>
+    <div><span class="sw" style="background:var(--text)"></span>route, dashed: next turn</div>
     <div><span class="sw" style="background:var(--cyan)"></span>aircraft, track flown</div>
     <div><span class="sw" style="background:var(--green)"></span>commanded course</div>
   </div>
@@ -172,13 +172,16 @@ function draw(s) {
   // Everything to fit on screen.
   const pts = [...s.plan, ...trail];
   if (s.aircraft) pts.push(s.aircraft);
+  // The turns' pieces: arcs, and a teardrop's outbound line.
+  const parts = s.route ? [...s.route.turn, ...s.route.turn_ahead] : [];
   if (s.route) pts.push(...s.route.points);
+  for (const p of parts) if (p.kind === "line") pts.push(p.from, p.to);
   if (pts.length === 0) { label(W / 2 - 60, H / 2, "waiting for data", "#7d8a9a"); return; }
   origin = origin || pts[0];
   const xy = pts.map(toXY);
   const circles = [];
   if (s.hold) circles.push(s.hold);
-  if (s.route && s.route.turn) circles.push(s.route.turn);
+  for (const p of parts) if (p.kind === "arc") circles.push(p);
   for (const c of circles) {
     const o = toXY(c.center);
     xy.push({ x: o.x - c.radius_m, y: o.y - c.radius_m }, { x: o.x + c.radius_m, y: o.y + c.radius_m });
@@ -197,7 +200,8 @@ function draw(s) {
     for (let i = 0; i + 1 < r.length; i++) {
       line(r[i], r[i + 1], i === s.route.active_leg ? "#e879f9" : "#d7dee8", i === s.route.active_leg ? 3 : 1.5);
     }
-    if (s.route.turn) arc(s.route.turn, S, scale, "#e879f9", 3);
+    for (const p of s.route.turn_ahead) turnPart(p, S, scale, "#d7dee8", 1.5, [6, 4]);
+    for (const p of s.route.turn) turnPart(p, S, scale, "#e879f9", 3);
   } else if (s.plan.length > 1) {
     const r = s.plan.map(S);
     for (let i = 0; i + 1 < r.length; i++) line(r[i], r[i + 1], "#7d8a9a", 1, [6, 6]);
@@ -242,9 +246,13 @@ function line(a, b, color, width, dash) {
   ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
 }
 // A bearing b (clockwise from north) is canvas angle b - 90° (clockwise from east, y down).
-function arc(a, S, scale, color, width) {
+function turnPart(p, S, scale, color, width, dash) {
+  if (p.kind === "line") line(S(p.from), S(p.to), color, width, dash);
+  else arc(p, S, scale, color, width, dash);
+}
+function arc(a, S, scale, color, width, dash) {
   const o = S(a.center), start = rad(a.start_bearing_deg - 90), end = rad(a.start_bearing_deg + a.sweep_deg - 90);
-  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash([]);
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash || []);
   ctx.beginPath(); ctx.arc(o.x, o.y, a.radius_m * scale, start, end, a.sweep_deg < 0); ctx.stroke();
 }
 function label(x, y, text, color) { ctx.fillStyle = color; ctx.font = "12px ui-monospace, Menlo, monospace"; ctx.fillText(text, x, y); }
