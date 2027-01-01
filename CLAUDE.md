@@ -21,6 +21,9 @@ results. Add new test results there, not here.
 - Control level: course, altitude (and later speed) targets in GUIDED mode, sent as `COMMAND_INT`.
   Not plain waypoints (ArduPilot would do the navigation) and not attitude targets (latency).
 - Keep navigation math (`lnav`, `vnav`, `route`, `fms`) free of MAVLink and I/O so it can be unit tested.
+  `sim.rs` (test-only) flies routes through `Fms` with a plane model calibrated to SITL; its limits
+  have a margin over what it flew when set. Re-calibrate `Model::default()` against SITL or the real
+  plane rather than loosening a limit to make a test pass.
 - The plan lives in ArduPilot's mission (uploaded by QGroundControl), downloaded on every switch into
   GUIDED. It is *not* loaded from a file. ArduPlane (this version, without MAVLink 2 extensions)
   gives no notice of a new upload, hence the download on entering GUIDED.
@@ -82,7 +85,8 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Closed-loop simulator in `cargo test`.
+- Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (reversals, descents, sharp
+  corners), and later `Control` through a fake connection.
 - Reversals, speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe

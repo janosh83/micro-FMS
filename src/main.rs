@@ -29,6 +29,9 @@ mod mission;
 mod params;
 mod replay;
 mod route;
+// The closed-loop simulator exists only in `cargo test` builds, like test-only helpers in Python.
+#[cfg(test)]
+mod sim;
 mod tlog;
 mod vnav;
 mod web;

@@ -117,10 +117,14 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file, and a reader |
 | `src/replay.rs` | A connection that plays a `.tlog` back at the clock's pace |
 | `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
+| `src/sim.rs` | Closed-loop simulator for tests: a simple plane flying the FMS's commands |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
 | `tools/failsafe_test.py` | SITL test: the GCS and RC failsafes still work with the FMS steering |
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
+`cargo test` also flies whole routes with the FMS in the loop (`sim.rs`): a simple plane that
+responds like ArduPlane in GUIDED, calibrated to SITL. `cargo test sim -- --nocapture` prints what
+each simulated flight did (path error, bank, altitudes). It is a model: check in SITL what matters.
 
 ## Settings
 

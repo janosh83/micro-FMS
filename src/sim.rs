@@ -1,0 +1,294 @@
+//! Closed-loop simulator for tests: a simple plane that flies the FMS's commands the way
+//! ArduPlane does in GUIDED, so whole routes can be flown in `cargo test` in milliseconds.
+//!
+//! It drives `Fms` directly (no MAVLink, no threads), at the FMS's 2 Hz, while the plane moves at
+//! 20 Hz and keeps the last command in between, as ArduPlane does.
+//!
+//! The plane, from ArduPlane 4.7.3's GUIDED code (`mode_guided.cpp`) and what SITL showed:
+//! - Bank command = `GUIDED_P` × course-over-ground error (P only: `GUIDED_I` and `_D` are 0),
+//!   capped by the bank limit sent with the course. The bank follows it with a first-order lag.
+//! - Turn rate `g tan(bank) / airspeed`, times `turn_efficiency`: SITL turned at about 80% of it.
+//! - Altitude approaches the target at most at the climb and sink limits (TECS).
+//! - Constant airspeed; the wind is known exactly (as if ArduPilot's estimate were perfect).
+//!
+//! It is a model, not ArduPlane: check anything that matters in SITL too.
+
+use crate::fms::{Fms, Nav, Output};
+use crate::lnav::{self, GRAVITY, Point, Velocity};
+
+/// How the simulated plane responds.
+#[derive(Debug, Clone, Copy)]
+pub struct Model {
+    pub airspeed_mps: f64,
+    /// ArduPlane's `GUIDED_P`, centidegrees of bank per radian of course error.
+    pub heading_gain: f64,
+    /// The bank limit the FMS sends (`max_bank_deg` in `fms.toml`).
+    pub max_bank_deg: f64,
+    /// Time constant of the bank following its command: the lag of the roll controller and the
+    /// airframe together.
+    pub roll_time_s: f64,
+    /// Fraction of the coordinated turn rate actually flown.
+    pub turn_efficiency: f64,
+    /// Time constant of the altitude approaching its target, before the rate limits.
+    pub alt_time_s: f64,
+    pub climb_max_mps: f64,
+    pub sink_max_mps: f64,
+}
+
+impl Default for Model {
+    /// Close to the SITL plane. With `roll_time_s` 1.2 the square in `tests` trails its calm 90°
+    /// turns by 19 m (SITL: 17-19 m) and its worst turn in wind by 21 m (SITL: 23 m, 7 m/s).
+    fn default() -> Self {
+        Model {
+            airspeed_mps: 22.0,
+            heading_gain: 5000.0,
+            max_bank_deg: 30.0,
+            roll_time_s: 1.2,
+            turn_efficiency: 0.8,
+            alt_time_s: 3.0,
+            climb_max_mps: 5.0,
+            sink_max_mps: 5.0,
+        }
+    }
+}
+
+/// The simulated plane's state.
+#[derive(Debug, Clone, Copy)]
+pub struct Plane {
+    pub position: Point,
+    /// Where the nose points, degrees: the air-relative direction.
+    pub heading_deg: f64,
+    /// Positive = right wing down.
+    pub bank_deg: f64,
+    pub alt_m: f64,
+    /// The air's velocity.
+    pub wind: Velocity,
+}
+
+impl Plane {
+    /// Velocity over the ground: through the air along the heading, plus the wind.
+    pub fn ground(&self, model: &Model) -> Velocity {
+        let air = Velocity::towards(self.heading_deg, model.airspeed_mps);
+        Velocity {
+            north_mps: air.north_mps + self.wind.north_mps,
+            east_mps: air.east_mps + self.wind.east_mps,
+        }
+    }
+
+    /// What the FMS would be told.
+    pub fn nav(&self, model: &Model) -> Nav {
+        Nav {
+            position: self.position,
+            ground: self.ground(model),
+            wind: self.wind,
+            alt_m: self.alt_m,
+        }
+    }
+
+    /// Moves the plane on by `dt_s`, flying `command` (the last one sent, if any).
+    fn step(&mut self, command: Option<Output>, model: &Model, dt_s: f64) {
+        let ground = self.ground(model);
+        let (bank_cmd, alt_target) = match command {
+            Some(out) => {
+                // Course error in radians, -pi..pi, against the track over the ground.
+                let error_deg = lnav::course_change_deg(ground.track_deg(), out.lateral.course_deg);
+                let bank = model.heading_gain / 100.0 * error_deg.to_radians();
+                (
+                    bank.clamp(-model.max_bank_deg, model.max_bank_deg),
+                    out.vertical.alt_m,
+                )
+            }
+            // Nothing commanded yet: wings level, same altitude.
+            None => (0.0, self.alt_m),
+        };
+        // First-order lag, like `x += (target - x) * dt / tau` in a Python loop.
+        self.bank_deg += (bank_cmd - self.bank_deg) * (dt_s / model.roll_time_s).min(1.0);
+        let turn_rate_rad =
+            GRAVITY * self.bank_deg.to_radians().tan() / model.airspeed_mps * model.turn_efficiency;
+        self.heading_deg = lnav::wrap_360(self.heading_deg + turn_rate_rad.to_degrees() * dt_s);
+
+        let climb = ((alt_target - self.alt_m) / model.alt_time_s)
+            .clamp(-model.sink_max_mps, model.climb_max_mps);
+        self.alt_m += climb * dt_s;
+
+        // The ground velocity from before the heading changed: fine for steps of 50 ms.
+        let distance = ground.speed_mps() * dt_s;
+        self.position = lnav::destination(self.position, ground.track_deg(), distance);
+    }
+}
+
+/// One FMS cycle of a simulated flight.
+#[derive(Debug, Clone, Copy)]
+pub struct Sample {
+    pub t_s: f64,
+    pub nav: Nav,
+    pub bank_deg: f64,
+    pub phase: &'static str,
+    pub output: Option<Output>,
+}
+
+/// The plane moves in steps of this; the FMS runs every `STEPS_PER_TICK` of them (2 Hz).
+const DT_S: f64 = 0.05;
+const STEPS_PER_TICK: usize = 10;
+
+/// Engages the FMS (the pilot selecting GUIDED) and flies for `duration_s`, in control all the
+/// time. Returns one sample per FMS cycle.
+pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> Vec<Sample> {
+    fms.engage(Some(plane.nav(model)));
+    let ticks = (duration_s / (DT_S * STEPS_PER_TICK as f64)).round() as usize;
+    let mut samples = Vec::with_capacity(ticks);
+    for tick in 0..ticks {
+        let nav = plane.nav(model);
+        let output = fms.update(nav, true);
+        samples.push(Sample {
+            t_s: tick as f64 * DT_S * STEPS_PER_TICK as f64,
+            nav,
+            bank_deg: plane.bank_deg,
+            phase: fms.phase().name(),
+            output,
+        });
+        for _ in 0..STEPS_PER_TICK {
+            plane.step(output, model, DT_S);
+        }
+    }
+    samples
+}
+
+/// Largest |cross-track| over the samples, in meters; 0 if nothing was commanded.
+pub fn max_cross_track_m<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> f64 {
+    samples
+        .into_iter()
+        .filter_map(|s| s.output)
+        .map(|o| o.lateral.cross_track_m.abs())
+        .fold(0.0, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::{Tuning, Waypoint};
+
+    const HOME: Point = Point {
+        lat: 49.0805,
+        lon: 16.3547,
+    };
+
+    fn wp(bearing_deg: f64, dist_m: f64, alt_m: f64) -> Waypoint {
+        Waypoint {
+            point: lnav::destination(HOME, bearing_deg, dist_m),
+            alt_m: Some(alt_m),
+        }
+    }
+
+    /// A square of 800 m sides north-east of home, flown clockwise, with a climb and a descent.
+    fn square() -> Vec<Waypoint> {
+        vec![
+            wp(0.0, 800.0, 80.0),
+            wp(45.0, 800.0 * 2f64.sqrt(), 100.0),
+            wp(90.0, 800.0, 100.0),
+            wp(0.0, 0.0, 60.0),
+        ]
+    }
+
+    /// At home at 50 m, flying north, in `wind`.
+    fn plane(wind: Velocity) -> Plane {
+        Plane {
+            position: HOME,
+            heading_deg: 0.0,
+            bank_deg: 0.0,
+            alt_m: 50.0,
+            wind,
+        }
+    }
+
+    fn fly_square(wind: Velocity) -> Vec<Sample> {
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(square());
+        fly(&mut fms, plane(wind), &Model::default(), 400.0)
+    }
+
+    fn hold_start(samples: &[Sample]) -> Option<f64> {
+        samples.iter().find(|s| s.phase == "HOLD").map(|s| s.t_s)
+    }
+
+    /// Prints what a flight did: `cargo test sim -- --nocapture` shows it.
+    fn report(name: &str, samples: &[Sample]) {
+        let enroute = samples.iter().filter(|s| s.phase == "ENROUTE");
+        let hold = samples.iter().filter(|s| s.phase == "HOLD");
+        let max_bank = samples.iter().map(|s| s.bank_deg.abs()).fold(0.0, f64::max);
+        let min_alt = samples.iter().map(|s| s.nav.alt_m).fold(f64::MAX, f64::min);
+        println!(
+            "{name}: hold at {:?} s, max cross-track enroute {:.1} m, in hold {:.1} m, \
+             max bank {max_bank:.1}°, min alt {min_alt:.1} m, final alt {:.1} m",
+            hold_start(samples),
+            max_cross_track_m(enroute),
+            max_cross_track_m(hold),
+            samples.last().map_or(0.0, |s| s.nav.alt_m),
+        );
+    }
+
+    #[test]
+    fn a_straight_leg_is_held_on_track() {
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![wp(0.0, 2000.0, 50.0)]);
+        let samples = fly(&mut fms, plane(Velocity::CALM), &Model::default(), 60.0);
+        report("straight", &samples);
+        assert!(max_cross_track_m(&samples) < 1.0);
+    }
+
+    /// Checks a flight of the square: hold reached in time, path and altitudes kept. The limits
+    /// leave a margin over what the model flew when they were set (see `report`).
+    fn check_square(samples: &[Sample], hold_by_s: f64, max_error_m: f64) {
+        let hold = hold_start(samples).expect("never reached the hold");
+        assert!(hold < hold_by_s, "hold only at {hold} s");
+        let enroute = samples.iter().filter(|s| s.phase == "ENROUTE");
+        let error = max_cross_track_m(enroute);
+        assert!(error < max_error_m, "enroute {error:.1} m off the path");
+        let in_hold = max_cross_track_m(samples.iter().filter(|s| s.phase == "HOLD"));
+        assert!(in_hold < max_error_m, "hold {in_hold:.1} m off the orbit");
+
+        let max_alt = samples.iter().map(|s| s.nav.alt_m).fold(0.0, f64::max);
+        assert!(
+            (max_alt - 100.0).abs() < 2.0,
+            "highest {max_alt:.1} m, plan 100 m"
+        );
+        let last = samples.last().unwrap().nav.alt_m;
+        assert!(
+            (last - 60.0).abs() < 1.0,
+            "holding at {last:.1} m, plan 60 m"
+        );
+    }
+
+    #[test]
+    fn the_square_is_flown_calm() {
+        let samples = fly_square(Velocity::CALM);
+        report("square, calm", &samples);
+        // Flown: hold at 141 s, 18.8 m enroute, 19.6 m in the hold.
+        check_square(&samples, 150.0, 25.0);
+    }
+
+    #[test]
+    fn the_square_is_flown_in_wind() {
+        let samples = fly_square(Velocity::wind_from(270.0, 8.0));
+        report("square, 8 m/s from the west", &samples);
+        // Flown: hold at 151.5 s, 21.3 m enroute, 16.8 m in the hold.
+        check_square(&samples, 160.0, 28.0);
+    }
+
+    #[test]
+    fn flying_away_turns_back_onto_the_route() {
+        // GUIDED selected flying south, away from waypoint 1 to the north.
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![wp(0.0, 1500.0, 50.0), wp(0.0, 3000.0, 50.0)]);
+        let away = Plane {
+            heading_deg: 180.0,
+            ..plane(Velocity::CALM)
+        };
+        let samples = fly(&mut fms, away, &Model::default(), 120.0);
+        report("flying away", &samples);
+        assert!(max_cross_track_m(&samples) < 25.0);
+        // Back on the route's line (east of home = 0) and heading north by the end.
+        let last = samples.last().unwrap();
+        assert!(lnav::course_change_deg(last.nav.ground.track_deg(), 0.0).abs() < 5.0);
+    }
+}

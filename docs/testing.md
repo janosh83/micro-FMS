@@ -119,3 +119,20 @@ Startup check of the failsafe settings (`params.rs`), SITL:
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.
 - Real Pi Zero 2 W (Pi OS Lite 64-bit, trixie) against SITL on the Mac through an SSH tunnel.
 - Not yet run with a real flight controller.
+
+## Simulator
+
+2027-01-01, `sim.rs` against the SITL results above. Plane model: P-only course control with
+`GUIDED_P` 5000 (as ArduPlane 4.7.3), 80% of the coordinated turn rate, 22 m/s. The roll time
+constant was chosen to match SITL:
+
+| Roll time constant | Square calm, worst turn | Square, 8 m/s wind, worst turn |
+|--------------------|-------------------------|--------------------------------|
+| 0.5 s | 13.1 m | 16.0 m |
+| 1.0 s | 15.9 m | 19.2 m |
+| **1.2 s** (default) | **18.8 m** | **21.3 m** |
+| 1.5 s | 22.4 m | 32.5 m |
+
+SITL: 17-19 m calm, 23 m worst with 7 m/s. With 1.2 s, the fly-away entry turn (about 180°)
+trails by 16.2 m (SITL, 198°: 16 m). The hold in wind is held better than in SITL (16.8 m, SITL
+21 m). Planning arcs at 35° instead of 20° made three of the four simulator tests fail.
