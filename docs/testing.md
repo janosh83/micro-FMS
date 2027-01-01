@@ -180,3 +180,15 @@ Sweep of the turn back, calm / tailwind, for 150-180°:
 
 With the teardrop turned off (threshold above 180°) the test fails. Not yet flown in SITL.
 
+Teardrop radius at a higher bank, 2027-01-01. Extent and error off the planned path in the turn,
+for 150-180°, with the model's 80% turn rate (SITL) and, for comparison, with a plane turning at
+the full rate:
+
+| Teardrop radius | Calm: off path, extent | 8 m/s tail: off path, extent | Full turn rate, calm |
+|-----------------|------------------------|------------------------------|----------------------|
+| 20° at highest groundspeed | 19-23 m, 415 m | 21-22 m, 770 m | 12-14 m, 409 m |
+| 25° at highest groundspeed | 53-61 m, 370 m | 30-31 m, 608 m | 24-27 m, 321 m |
+| **20° at airspeed, at most 25° at highest groundspeed** (chosen) | 19-23 m, 415 m | 30-31 m, 608 m | - |
+
+In calm air 25° saves ~40 m but the SITL-like plane cannot keep up: it has no bank left.
+

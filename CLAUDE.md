@@ -57,7 +57,8 @@ results. Add new test results there, not here.
 - From 150° (`route::TEARDROP_FROM_DEG`) a corner is a teardrop instead (`lnav::teardrop`): a fly-by
   turning away by `240° - Δ` at the waypoint, an outbound line of `R |tan 120°|` ≈ 1.7 R, and a 240°
   turn back that ends on the next leg's line before the waypoint, which is then flown over again.
-  Its radius is planned at `turn_bank_deg` for the highest groundspeed of the 240°. A route's turn
+  Radius: `max(R(airspeed, turn_bank_deg), R(highest groundspeed of the 240°, sharp_turn_bank_deg))`,
+  so a tailwind grows it only until its fastest point needs the sharp bank (25°). A route's turn
   is a list of segments (arc, line, arc) flown in order. The sweep was picked in the simulator.
 - Fly-by waypoints are never overflown: a waypoint's altitude is due where the turn after it starts.
 - Arcs are planned at 20° bank while ArduPlane may use 30°, leaving bank to correct with.
@@ -76,8 +77,10 @@ results. Add new test results there, not here.
 ## Known weaknesses
 
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
-- Teardrops are large: in the simulator 415 m from the waypoint calm, 770 m with 8 m/s tailwind into
-  the corner (radius planned for 30 m/s). Mind the geofence and line of sight. Not flown in SITL yet.
+- Teardrops are large: in the simulator 415 m from the waypoint calm, 608 m with 8 m/s tailwind into
+  the corner. Mind the geofence and line of sight. Not flown in SITL yet. Planning calm teardrops
+  at 25° too would save only ~40 m there, and the SITL-like plane (80% of the turn rate) trails
+  them by 55-60 m instead of ~20 m; recheck once the real plane is calibrated.
   The CDU shows only the arc being flown, not the teardrop ahead.
 - The plane trails arcs on the outside: SITL turned at ~80% of the ideal rate, plus roll-in lag.
   Calibrate on the real plane.
@@ -90,7 +93,7 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Teardrops: fly them in SITL; maybe a smaller radius (sharp bank) in wind; the CDU drawing them.
+- Teardrops: fly them in SITL; the CDU drawing them.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).

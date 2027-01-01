@@ -27,7 +27,8 @@ pub struct Tuning {
     /// to correct with.
     pub turn_bank_deg: f64,
     /// Bank allowed to tighten corners sharper than 120°, whose turns may not start earlier (see
-    /// `lnav::turn_arc`). At least `turn_bank_deg`, below the bank limit.
+    /// `lnav::turn_arc`), and to keep teardrops small in a tailwind (see `turn_after`). At least
+    /// `turn_bank_deg`, below the bank limit.
     pub sharp_turn_bank_deg: f64,
     /// The autopilot's heading controller gain, centidegrees of bank per radian of course error
     /// (ArduPlane's `GUIDED_P`). Used to lead the course on an arc.
@@ -179,7 +180,15 @@ impl Route {
             let outbound = leg.track_deg() - dir * (lnav::TEARDROP_SWEEP_DEG - change.abs());
             let sweep = dir * lnav::TEARDROP_SWEEP_DEG;
             let speed_mps = lnav::max_groundspeed_in_turn(outbound, sweep, airspeed_mps, wind);
-            let radius_m = lnav::turn_radius_m(speed_mps, self.tuning.turn_bank_deg);
+            // A teardrop's size grows with R, and a tailwind grows R. So the wind may only grow
+            // it until the fastest point of the turn needs the sharp bank; without wind, or
+            // against a slight one, it is the usual `turn_bank_deg` radius for the airspeed.
+            let sharp_bank_deg = self
+                .tuning
+                .sharp_turn_bank_deg
+                .max(self.tuning.turn_bank_deg);
+            let radius_m = lnav::turn_radius_m(airspeed_mps, self.tuning.turn_bank_deg)
+                .max(lnav::turn_radius_m(speed_mps, sharp_bank_deg));
             let Teardrop {
                 out,
                 outbound,

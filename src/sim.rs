@@ -377,8 +377,9 @@ mod tests {
             (165.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
             (177.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
             (180.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
-            (150.0, tail, "8 m/s tail", 28.0, 820.0, 8.0),
-            (177.0, tail, "8 m/s tail", 28.0, 820.0, 8.0),
+            // Up to the sharp bank at the fastest point: trails more, 20% smaller than at 20°.
+            (150.0, tail, "8 m/s tail", 36.0, 650.0, 8.0),
+            (177.0, tail, "8 m/s tail", 36.0, 650.0, 8.0),
         ];
         println!("corner | wind       | in turn: off path, extent | after: worst, within 5 m from");
         for (change, wind, label, max_turn_m, max_extent_m, max_after_m) in cases {
