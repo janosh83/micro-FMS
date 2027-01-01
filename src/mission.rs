@@ -10,7 +10,7 @@
 //! passes it ArduPilot's mission replies through a channel; it sends with the shared connection.
 
 use crate::clock::Clock;
-use crate::link::Result;
+use crate::link::{Result, exchange};
 use crate::lnav::Point;
 use crate::route::Waypoint;
 use mavlink::dialects::ardupilotmega::{
@@ -18,12 +18,7 @@ use mavlink::dialects::ardupilotmega::{
     MavCmd, MavFrame, MavMessage, MavMissionResult,
 };
 use mavlink::{MavConnection, MavHeader};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
-
-/// In clock time, like every duration here.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
-const ATTEMPTS: u32 = 3;
+use std::sync::mpsc::Receiver;
 
 /// The route part of a mission: waypoints in order, plus what was left out and why.
 #[derive(Debug, PartialEq)]
@@ -34,6 +29,8 @@ pub struct Plan {
     /// Sequence numbers of waypoints whose altitude could not be used (terrain frames).
     pub no_altitude: Vec<u16>,
 }
+
+const NO_REPLY: &str = "no reply from the aircraft";
 
 /// Whether `message` (from ArduPilot itself) belongs to a mission download.
 pub fn is_reply(message: &MavMessage) -> bool {
@@ -62,7 +59,8 @@ pub fn download(
     let count = exchange(connection, replies, me, clock, &list, |m| match m {
         MavMessage::MISSION_COUNT(c) => Some(c.count),
         _ => None,
-    })?;
+    })?
+    .ok_or(NO_REPLY)?;
 
     let mut items = Vec::with_capacity(usize::from(count));
     for seq in 0..count {
@@ -74,7 +72,8 @@ pub fn download(
         let item = exchange(connection, replies, me, clock, &request, |m| match m {
             MavMessage::MISSION_ITEM_INT(item) if item.seq == seq => Some(item.clone()),
             _ => None,
-        })?;
+        })?
+        .ok_or(NO_REPLY)?;
         items.push(item);
     }
 
@@ -86,37 +85,6 @@ pub fn download(
     });
     connection.send(me, &ack)?;
     Ok(items)
-}
-
-/// Sends `request` and waits for the reply that `pick` accepts, resending on a timeout.
-/// `pick` is a closure, like a Python lambda: it returns `Some(value)` for the reply we want.
-fn exchange<T>(
-    connection: &impl MavConnection<MavMessage>,
-    replies: &Receiver<MavMessage>,
-    me: &MavHeader,
-    clock: Clock,
-    request: &MavMessage,
-    pick: impl Fn(&MavMessage) -> Option<T>,
-) -> Result<T> {
-    for _ in 0..ATTEMPTS {
-        connection.send(me, request)?;
-        let deadline = clock.now() + REPLY_TIMEOUT;
-        loop {
-            // `recv_timeout` sleeps until a message arrives or the time is up, like
-            // `queue.get(timeout=...)` in Python.
-            let left = deadline.saturating_duration_since(clock.now());
-            match replies.recv_timeout(clock.real_time(left)) {
-                Ok(message) => {
-                    if let Some(value) = pick(&message) {
-                        return Ok(value);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => break, // resend
-                Err(RecvTimeoutError::Disconnected) => return Err("receiving stopped".into()),
-            }
-        }
-    }
-    Err(format!("no reply from the aircraft after {ATTEMPTS} attempts").into())
 }
 
 /// Picks the route waypoints out of a downloaded mission.

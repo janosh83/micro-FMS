@@ -5,9 +5,10 @@
 //!
 //! Four threads:
 //! ```text
-//!   receive ── mission replies ──> mission downloads ──┐
-//!      │                               ^               │ Event::Mission
-//!      │ Event::Message                │ request       v
+//!   receive ── mission and ──> requests: mission download, ──┐
+//!      │      parameter replies    failsafe settings         │ Event::Mission, Event::Failsafe
+//!      │                               ^                     │
+//!      │ Event::Message                │ Request             v
 //!      └────────────────────────> control loop (main thread, 2 Hz tick) ──> commands
 //!                                                      │ Snapshot (watch)
 //!                                                      v
@@ -25,6 +26,7 @@ mod guided;
 mod link;
 mod lnav;
 mod mission;
+mod params;
 mod replay;
 mod route;
 mod tlog;
@@ -32,7 +34,7 @@ mod vnav;
 mod web;
 
 use clock::Clock;
-use control::{Control, Event};
+use control::{Control, Event, Request};
 use link::{FMS_COMPONENT, Result, recv};
 use mavlink::dialects::ardupilotmega::{
     COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, MavCmd, MavMessage, WIND_DATA,
@@ -253,34 +255,36 @@ fn fly(
     // gets. `mpsc` = multiple producer, single consumer: senders can be cloned, receivers not.
     let (events_tx, events) = mpsc::channel();
     let (replies_tx, replies) = mpsc::channel();
-    let (downloads, download_requests) = mpsc::channel();
-    let mission_events = events_tx.clone();
+    let (requests_tx, requests) = mpsc::channel();
+    let request_events = events_tx.clone();
 
     // Scoped threads may borrow from this function (here the connection) because the scope waits
     // for them all before it returns. `move` hands each thread its own senders and receivers.
     thread::scope(|scope| {
         scope.spawn(move || receive(connection, aircraft_id, events_tx, replies_tx));
         scope.spawn(move || {
-            serve_downloads(
+            serve_requests(
                 connection,
                 me,
                 target_system,
-                download_requests,
+                requests,
                 replies,
-                mission_events,
+                request_events,
                 clock,
             )
         });
-        let mut control = Control::new(connection, me, target_system, settings, downloads, web_tx);
+        let mut control =
+            Control::new(connection, me, target_system, settings, requests_tx, web_tx);
         control.request_download();
+        control.request_failsafe_check();
         run_control(&mut control, events, clock)
         // Returning drops `control` and `events`, so the other threads find their channels
         // closed and end, and the scope can finish.
     })
 }
 
-/// The receiving thread: reads every message and passes it on. Mission replies go to the mission
-/// thread, the rest to the control loop. Ends when the control loop is gone or the link fails.
+/// The receiving thread: reads every message and passes it on. Replies to the request thread's
+/// requests go to it, the rest to the control loop. Ends when the control loop is gone or the link fails.
 fn receive(
     connection: &impl MavConnection<MavMessage>,
     aircraft_id: u32,
@@ -299,8 +303,8 @@ fn receive(
         if header.system_id != aircraft_id {
             continue;
         }
-        if header.component_id == 1 && mission::is_reply(&message) {
-            // Nobody waiting for replies is fine: they are only wanted during a download.
+        if header.component_id == 1 && (mission::is_reply(&message) || params::is_reply(&message)) {
+            // Nobody waiting for replies is fine: they are only wanted during a request.
             let _ = replies.send(message);
             continue;
         }
@@ -311,26 +315,38 @@ fn receive(
     }
 }
 
-/// The mission thread: one download per request, the result sent back as an event. Several
-/// requests waiting are answered by one download. Ends when the control loop is gone.
-fn serve_downloads(
+/// The request thread: mission downloads and failsafe checks, one at a time, the results sent
+/// back as events. Several requests of a kind waiting are answered once. Ends when the control
+/// loop is gone.
+fn serve_requests(
     connection: &impl MavConnection<MavMessage>,
     me: MavHeader,
     target_system: u8,
-    requests: Receiver<()>,
+    requests: Receiver<Request>,
     replies: Receiver<MavMessage>,
     events: Sender<Event>,
     clock: Clock,
 ) {
     // `recv` waits for a request; it fails once every `Sender` is dropped.
-    while requests.recv().is_ok() {
-        while requests.try_recv().is_ok() {}
-        let result = mission::download(connection, &replies, &me, target_system, clock)
-            .map(|items| mission::plan(&items))
-            // The error becomes text: a `Box<dyn Error>` cannot be moved between threads.
-            .map_err(|e| e.to_string());
-        if events.send(Event::Mission(result)).is_err() {
-            return;
+    while let Ok(first) = requests.recv() {
+        // `try_iter` takes whatever else is waiting, without waiting itself.
+        let pending: Vec<Request> = std::iter::once(first).chain(requests.try_iter()).collect();
+        // The mission first: the route waits for it. Errors become text: a `Box<dyn Error>`
+        // cannot be moved between threads.
+        if pending.contains(&Request::Mission) {
+            let result = mission::download(connection, &replies, &me, target_system, clock)
+                .map(|items| mission::plan(&items))
+                .map_err(|e| e.to_string());
+            if events.send(Event::Mission(result)).is_err() {
+                return;
+            }
+        }
+        if pending.contains(&Request::Failsafe) {
+            let result = params::read(connection, &replies, &me, target_system, clock)
+                .map_err(|e| e.to_string());
+            if events.send(Event::Failsafe(result)).is_err() {
+                return;
+            }
         }
     }
 }

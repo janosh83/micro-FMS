@@ -25,7 +25,9 @@ results. Add new test results there, not here.
   GUIDED. It is *not* loaded from a file. ArduPlane (this version, without MAVLink 2 extensions)
   gives no notice of a new upload, hence the download on entering GUIDED.
 - The control loop's state (`Control`) is owned by the main thread only: no locks. Other threads talk
-  to it over `mpsc` channels; the web CDU gets snapshots through a `watch` channel (`send_replace`,
+  to it over `mpsc` channels: the request thread does mission downloads and the failsafe
+  parameter check (`Request` in, `Event` back), one at a time, with replies routed to it by the
+  receive thread; the web CDU gets snapshots through a `watch` channel (`send_replace`,
   never blocks). `async` only in `web.rs`, in its own thread.
 - The flight log is a wrapper around the connection (`tlog::Logged`, implementing `MavConnection`):
   everything sent or received through it is logged, so new code needs nothing extra. Logging
@@ -129,6 +131,9 @@ altitude and within sight.
   in the command's frame (relative, absolute, terrain all accepted; z 0 and -1 DENIED). param3 "rate", 0 = max.
   But ArduPlane sets its demand to *current altitude* + rate × dt each update, so a few m/s barely moves the
   plane (SITL: 0.6 m/s sink with 6 m/s). Send 0 and shape the descent by moving the target. Cleared by mode change.
+- Parameters (`params.rs`): `PARAM_REQUEST_READ` by name, index -1. ArduPlane 4.7 answers a missing
+  name with `PARAM_ERROR`; older versions don't answer at all, so a timeout means "missing" too.
+  Values are `f32` whatever the type. `param_id` is a `CharArray<16>`: `"NAME".into()`, `.to_str()`.
 - `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
 - These commands may be missing from firmware for boards with little flash. Check `COMMAND_ACK`.
 - Reference: https://ardupilot.org/dev/docs/plane-commands-in-guided-mode.html

@@ -1,6 +1,6 @@
 //! The control loop's state: what the FMS knows about the aircraft and what it commands.
 //!
-//! Only the main thread touches it. The receiving and mission threads talk to it with `Event`s
+//! Only the main thread touches it. The receiving and request threads talk to it with `Event`s
 //! through a channel, so nothing here is shared between threads and nothing needs a lock.
 //! Messages only update the state; `tick` decides and commands, on its own clock, and publishes
 //! a snapshot for the web CDU.
@@ -11,6 +11,7 @@ use crate::guided;
 use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
+use crate::params;
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -35,8 +36,17 @@ pub enum Event {
     Message(MavHeader, MavMessage),
     /// A mission download finished.
     Mission(std::result::Result<Plan, String>),
+    /// The failsafe settings were read.
+    Failsafe(std::result::Result<params::Failsafe, String>),
     /// Receiving failed for good; the FMS stops.
     LinkLost(String),
+}
+
+/// What the control loop asks the request thread for. Its answers come back as `Event`s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Request {
+    Mission,
+    Failsafe,
 }
 
 /// `'a` is a lifetime: `Control` borrows the connection and must not outlive it. `C` is any
@@ -46,8 +56,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     me: MavHeader,
     target_system: u8,
     max_bank_deg: f64,
-    /// Asks the mission thread for a download.
-    downloads: Sender<()>,
+    /// Asks the request thread for a mission download or the failsafe settings.
+    requests: Sender<Request>,
     /// The web CDU's copy of the state; only the latest one is kept.
     web: watch::Sender<Snapshot>,
     fms: Fms,
@@ -72,7 +82,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         me: MavHeader,
         target_system: u8,
         settings: Settings,
-        downloads: Sender<()>,
+        requests: Sender<Request>,
         web: watch::Sender<Snapshot>,
     ) -> Self {
         let fms = Fms::new(settings.tuning);
@@ -81,7 +91,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             me,
             target_system,
             max_bank_deg: settings.max_bank_deg,
-            downloads,
+            requests,
             web,
             phase_name: fms.phase().name(),
             fms,
@@ -123,15 +133,40 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Event::Message(header, message) => self.on_message(header, message, now),
             Event::Mission(Ok(plan)) => self.on_plan(plan, now),
             Event::Mission(Err(e)) => self.note(format!("Mission download failed: {e}")),
+            Event::Failsafe(Ok(failsafe)) => self.on_failsafe(&failsafe),
+            Event::Failsafe(Err(e)) => self.note(format!(
+                "WARNING: failsafe settings not checked, could not read them: {e}"
+            )),
             Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
         }
         Ok(())
     }
 
-    /// Asks the mission thread to fetch the mission; the answer comes back as an `Event`.
+    /// Asks the request thread to fetch the mission; the answer comes back as an `Event`.
     pub fn request_download(&mut self) {
-        if self.downloads.send(()).is_err() {
-            self.note("Mission thread has stopped: no download");
+        self.request(Request::Mission);
+    }
+
+    /// Asks the request thread to read the failsafe settings, answered by an `Event` too.
+    pub fn request_failsafe_check(&mut self) {
+        self.request(Request::Failsafe);
+    }
+
+    fn request(&mut self, request: Request) {
+        if self.requests.send(request).is_err() {
+            self.note(format!(
+                "Request thread has stopped: no {request:?} request"
+            ));
+        }
+    }
+
+    /// The failsafe check's result. The FMS only warns; flying with them is the pilot's call.
+    fn on_failsafe(&mut self, failsafe: &params::Failsafe) {
+        // The FMS sends with the aircraft's own system ID.
+        let check = params::check(failsafe, self.target_system);
+        self.note(check.summary);
+        for warning in check.warnings {
+            self.note(format!("WARNING: {warning}"));
         }
     }
 

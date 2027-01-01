@@ -103,16 +103,17 @@ from QGroundControl or MAVProxy can be replayed too.
 
 | File | Contents |
 |------|----------|
-| `src/main.rs` | Startup, connection, threads (receive, mission download, control loop) |
+| `src/main.rs` | Startup, connection, threads (receive, requests, control loop) |
 | `src/control.rs` | Control loop state: messages in, commands out, event log |
 | `src/fms.rs` | Flight phases (Standby / Enroute / Hold), engage, update |
 | `src/route.rs` | Route through the waypoints: active leg, turn arcs, tuning |
 | `src/lnav.rs` | Lateral navigation math: legs, arcs, orbits, turns, wind |
 | `src/vnav.rs` | Vertical navigation: altitude target, top of descent |
 | `src/mission.rs` | Mission download from ArduPilot and waypoint selection |
+| `src/params.rs` | Startup check of ArduPilot's failsafe settings |
 | `src/guided.rs` | Building the GUIDED `COMMAND_INT` messages |
 | `src/config.rs` | Settings from `fms.toml` |
-| `src/link.rs` | MAVLink receive with timeout handling |
+| `src/link.rs` | MAVLink receive with timeout handling, request/reply with retries |
 | `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file, and a reader |
 | `src/replay.rs` | A connection that plays a `.tlog` back at the clock's pace |
 | `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
@@ -210,5 +211,11 @@ ArduPilot settings to check, because the defaults do nothing in GUIDED:
 - `MAV_GCS_SYSID` = the ground station's ID (255 for QGroundControl), with `MAV_GCS_SYSID_HI`
   not covering 1. The FMS sends as system 1, so it then can't count as the ground station:
   tested in SITL, the failsafe still switched to RTL with the FMS connected and steering.
+- `THR_FAILSAFE = 1` (the default): a lost RC link is detected and acted on.
+
+The FMS reads these when it connects and prints a summary line, plus a `WARNING:` for
+`FS_LONG_ACTN = 0`, `THR_FAILSAFE` 0 or 2, or ground station IDs that include its own. They
+appear in the CDU's event log too. It only warns: it flies whatever the settings. Older
+firmware calls `MAV_GCS_SYSID` `SYSID_MYGCS`, which is read instead.
 
 Test results so far are in [docs/testing.md](docs/testing.md).

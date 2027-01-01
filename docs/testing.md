@@ -92,6 +92,15 @@ then stopped its heartbeats:
 
 So the FMS's traffic (system 1, component 191, no heartbeats) does not hide a lost ground station.
 
+Startup check of the failsafe settings (`params.rs`), SITL:
+
+- Defaults: "Failsafe: long action 0 (continue), RC failsafe 1 (on), GCS failsafe 0 (off),
+  ground station ID 255" and the `FS_LONG_ACTN = 0` warning, a second after connecting.
+- `FS_LONG_ACTN = 1`, `MAV_GCS_SYSID = 1`: no long action warning, the ground station ID one instead.
+- `SYSID_MYGCS` (the pre-4.7 name) asked of 4.7.3: `PARAM_ERROR`, error 1 (does not exist).
+- Replays at 50x: an older log without parameter replies gives "failsafe settings not checked";
+  a new one replays the check as it ran.
+
 ## Platforms
 
 - SITL in Docker with the FMS on the Mac and on the simulated Pi. Checked with a takeoff.
