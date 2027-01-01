@@ -47,7 +47,10 @@ fallback and for comparison. No network to the Pi is needed.
 - **Enroute**: on switching into GUIDED, a route already in progress is resumed. Otherwise the plane
   turns from its current track onto a direct line to waypoint 1, then flies the legs. Corners are
   flown as fly-by arcs started at the turn anticipation distance and planned for the full tailwind
-  of the turn.
+  of the turn. Corners of 150° and more, where a fly-by would end far beside the next leg, are
+  flown as a teardrop: past the waypoint, out at an angle, a 240° turn back onto the next leg, and
+  over the waypoint again. It takes the plane about 400 m from the waypoint in calm air, more in
+  wind.
 - **Hold**: after the last waypoint, a right-hand orbit tangent to the last leg, at the last
   waypoint's altitude.
 

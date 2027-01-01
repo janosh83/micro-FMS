@@ -306,6 +306,9 @@ mod tests {
     struct Corner {
         worst_m: f64,
         established_m: Option<f64>,
+        /// During the turn: the furthest off the FMS's planned path, and from the waypoint.
+        turn_error_m: f64,
+        extent_m: f64,
     }
 
     /// Flies north 1500 m to the corner waypoint, then 1500 m on a leg turned by `change_deg`
@@ -339,40 +342,71 @@ mod tests {
             None => after_turn.first().map(|&(_, along)| along),
             Some(i) => after_turn.get(i + 1).map(|&(_, along)| along),
         };
+        let turning: Vec<&Sample> = samples
+            .iter()
+            .filter(|s| s.leg == Some((2, true)))
+            .collect();
+        let turn_error_m = max_cross_track_m(turning.iter().copied());
+        let extent_m = turning
+            .iter()
+            .map(|s| next.guide(s.nav.position, 1.0))
+            .map(|g| g.cross_track_m.hypot(next.length_m() - g.remaining_m))
+            .fold(0.0, f64::max);
         Corner {
             worst_m,
             established_m,
+            turn_error_m,
+            extent_m,
         }
     }
 
-    /// Where reversals stand: prints a table (`cargo test reversal -- --nocapture`). Only checks
-    /// that every corner ends on its leg: how far off it gets is the known weakness being worked on.
+    /// Corners up to full reversals: from 150° they are teardrops (`lnav::teardrop`), below that
+    /// fly-by arcs. Prints a table (`cargo test corners -- --nocapture`). The limits: each case
+    /// as flown when they were set, plus a margin (see `docs/testing.md`).
     #[test]
-    fn reversal_corners_today() {
+    fn corners_and_reversals() {
+        let tail = Velocity::wind_from(180.0, 8.0); // into the corner; a headwind after it
+        // (corner, wind, label, off the planned path in the turn, furthest from the waypoint,
+        // worst off the next leg after the turn)
         let cases = [
-            (90.0, Velocity::CALM, "calm"),
-            (120.0, Velocity::CALM, "calm"),
-            (135.0, Velocity::CALM, "calm"),
-            (150.0, Velocity::CALM, "calm"),
-            (165.0, Velocity::CALM, "calm"),
-            (177.0, Velocity::CALM, "calm"),
-            (180.0, Velocity::CALM, "calm"),
-            // Wind from the south: a tailwind into the corner, a headwind after it.
-            (150.0, Velocity::wind_from(180.0, 8.0), "8 m/s tail"),
-            (177.0, Velocity::wind_from(180.0, 8.0), "8 m/s tail"),
+            (90.0, Velocity::CALM, "calm", 25.0, 150.0, 20.0),
+            (120.0, Velocity::CALM, "calm", 25.0, 260.0, 15.0),
+            // A fly-by still, ending beside the next leg: the gap left below the teardrops.
+            (135.0, Velocity::CALM, "calm", 45.0, 260.0, 50.0),
+            (150.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
+            (165.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
+            (177.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
+            (180.0, Velocity::CALM, "calm", 28.0, 450.0, 15.0),
+            (150.0, tail, "8 m/s tail", 28.0, 820.0, 8.0),
+            (177.0, tail, "8 m/s tail", 28.0, 820.0, 8.0),
         ];
-        println!("corner | wind       | worst after turn | established after");
-        for (change, wind, label) in cases {
+        println!("corner | wind       | in turn: off path, extent | after: worst, within 5 m from");
+        for (change, wind, label, max_turn_m, max_extent_m, max_after_m) in cases {
             let c = fly_corner(change, wind);
             println!(
-                "{change:5.0}° | {label:<10} | {:12.0} m   | {}",
+                "{change:5.0}° | {label:<10} | {:6.0} m {:9.0} m     | {:6.0} m, {}",
+                c.turn_error_m,
+                c.extent_m,
                 c.worst_m,
                 c.established_m
                     .map_or("never".to_string(), |d| format!("{d:.0} m"))
             );
+            let case = format!("{change}° {label}");
+            assert!(c.established_m.is_some(), "{case}: never on the leg");
             assert!(
-                c.established_m.is_some(),
-                "{change}° {label}: never on the leg"
+                c.turn_error_m < max_turn_m,
+                "{case}: {:.0} m off in the turn",
+                c.turn_error_m
+            );
+            assert!(
+                c.extent_m < max_extent_m,
+                "{case}: {:.0} m from the waypoint",
+                c.extent_m
+            );
+            assert!(
+                c.worst_m < max_after_m,
+                "{case}: {:.0} m off the leg after",
+                c.worst_m
             );
         }
     }

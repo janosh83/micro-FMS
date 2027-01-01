@@ -54,6 +54,11 @@ results. Add new test results there, not here.
   proportion to course error, so a steady turn needs a steady error.
 - Above 120° of course change the anticipation is capped at `R tan 60°` and the radius tightened, down
   to `sharp_turn_bank_deg`. Beyond that the arc ends beside the next leg by `(R tan(Δ/2) - anticipation) sin Δ`.
+- From 150° (`route::TEARDROP_FROM_DEG`) a corner is a teardrop instead (`lnav::teardrop`): a fly-by
+  turning away by `240° - Δ` at the waypoint, an outbound line of `R |tan 120°|` ≈ 1.7 R, and a 240°
+  turn back that ends on the next leg's line before the waypoint, which is then flown over again.
+  Its radius is planned at `turn_bank_deg` for the highest groundspeed of the 240°. A route's turn
+  is a list of segments (arc, line, arc) flown in order. The sweep was picked in the simulator.
 - Fly-by waypoints are never overflown: a waypoint's altitude is due where the turn after it starts.
 - Arcs are planned at 20° bank while ArduPlane may use 30°, leaving bank to correct with.
 - A position older than 2 s is not used: no commands are sent (ArduPlane keeps the last targets).
@@ -70,10 +75,10 @@ results. Add new test results there, not here.
 
 ## Known weaknesses
 
-- Corners above ~131° and especially reversals: a fly-by arc cannot end on a nearly reversed leg (a
-  U-turn is 2R wide). The entry turn can create one at waypoint 1. Options: more sharp bank, starting
-  sharp turns earlier where the legs are long enough, or a different path for reversals (fly over,
-  then turn back onto the leg).
+- Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
+- Teardrops are large: in the simulator 415 m from the waypoint calm, 770 m with 8 m/s tailwind into
+  the corner (radius planned for 30 m/s). Mind the geofence and line of sight. Not flown in SITL yet.
+  The CDU shows only the arc being flown, not the teardrop ahead.
 - The plane trails arcs on the outside: SITL turned at ~80% of the ideal rate, plus roll-in lag.
   Calibrate on the real plane.
 
@@ -85,9 +90,10 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (reversals, descents, sharp
-  corners), and later `Control` through a fake connection.
-- Reversals, speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
+- Teardrops: fly them in SITL; maybe a smaller radius (sharp bank) in wind; the CDU drawing them.
+- Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
+  `Control` through a fake connection.
+- Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe
 altitude and within sight.

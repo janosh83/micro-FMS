@@ -156,3 +156,27 @@ along it the plane is before it stays within 5 m.
 The gap formula of `lnav::turn_arc` gives 80 m at 150° and 199 m at 177° (22 m/s, sharp bank 25°);
 the trailing on arcs adds the rest.
 
+Teardrops from 150° (`corners_and_reversals`), 2027-01-01, same corners. Columns: during the turn,
+the furthest off the planned path and from the waypoint; after it, the furthest off the next leg,
+and where along it (from the waypoint, negative = before it) the plane stays within 5 m.
+
+| Corner | Wind | In turn: off path | Extent | After: worst | Within 5 m from |
+|--------|------|-------------------|--------|--------------|-----------------|
+| 135° (fly-by) | calm | 39 m | 238 m | 42 m | 544 m |
+| 150° | calm | 23 m | 414 m | 10 m | 13 m |
+| 165° | calm | 21 m | 415 m | 11 m | -4 m |
+| 180° | calm | 19 m | 415 m | 11 m | -4 m |
+| 150° | 8 m/s tail | 22 m | 771 m | 3 m | -435 m |
+| 177° | 8 m/s tail | 21 m | 768 m | 3 m | -436 m |
+
+Sweep of the turn back, calm / tailwind, for 150-180°:
+
+| Sweep | In turn: off path | Extent | Within 5 m from (calm) |
+|-------|-------------------|--------|------------------------|
+| 210° | 17-19 m | 671 / 1240 m | -260 m |
+| 225° | 16-19 m | 500 / 925 m  | -85 m  |
+| 240° (chosen) | 19-23 m | 415 / 771 m | about 0 |
+| 255° | 27-43 m | 370 / 680 m  | +70 m  |
+
+With the teardrop turned off (threshold above 180°) the test fails. Not yet flown in SITL.
+

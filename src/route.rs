@@ -1,7 +1,7 @@
 //! A route of several legs, flown one after another. Each corner is flown as an arc that starts
 //! early enough to roll out on the next leg. Pure logic: no MAVLink.
 
-use crate::lnav::{self, Arc, Guidance, Leg, Point, Velocity};
+use crate::lnav::{self, Arc, Guidance, Leg, Point, Teardrop, Velocity};
 use serde::Deserialize;
 
 /// A waypoint of the plan: where, and optionally at what altitude (meters above home).
@@ -65,12 +65,25 @@ impl Tuning {
     }
 }
 
+/// Corners of at least this much course change are flown as a teardrop (`lnav::teardrop`): a
+/// fly-by arc would end beside the next leg, 100 m at 150° (see `docs/testing.md`).
+const TEARDROP_FROM_DEG: f64 = 150.0;
+
+/// A piece of a turn onto a leg. A fly-by or entry turn is one arc; a teardrop is an arc, its
+/// outbound line and its turn back.
+#[derive(Debug, Clone, Copy)]
+enum Segment {
+    Arc(Arc),
+    Line(Leg),
+}
+
 pub struct Route {
     waypoints: Vec<Point>,
     /// Index of the waypoint the active leg starts from; the leg ends at `active + 1`.
     active: usize,
-    /// The turn onto the active leg, while it is being flown.
-    turn: Option<Arc>,
+    /// What is left of the turn onto the active leg, the segment being flown first. Empty when
+    /// flying the leg itself.
+    turn: Vec<Segment>,
     tuning: Tuning,
 }
 
@@ -83,7 +96,7 @@ impl Route {
         Some(Route {
             waypoints,
             active: 0,
-            turn: None,
+            turn: Vec::new(),
             tuning,
         })
     }
@@ -91,7 +104,7 @@ impl Route {
     /// Starts the route with `arc`, a turn onto the first leg (see `lnav::direct_to_arc`).
     /// Takes `self` by value and gives it back changed, so it chains after `new`, like a builder.
     pub fn with_entry_turn(mut self, arc: Arc) -> Self {
-        self.turn = Some(arc);
+        self.turn = vec![Segment::Arc(arc)];
         self
     }
 
@@ -105,9 +118,12 @@ impl Route {
         self.active
     }
 
-    /// The turn being flown onto the active leg, if any.
+    /// The arc being flown onto the active leg, if any. `None` on a teardrop's outbound line.
     pub fn turn(&self) -> Option<Arc> {
-        self.turn
+        match self.turn.first() {
+            Some(Segment::Arc(arc)) => Some(*arc),
+            _ => None,
+        }
     }
 
     /// Leg number, counted from 1 for display. Past the end it equals the number of legs + 1.
@@ -145,20 +161,47 @@ impl Route {
         ahead
     }
 
-    /// The arc from leg `i` onto leg `i + 1`, and how far before their shared waypoint it
+    /// The turn from leg `i` onto leg `i + 1`, and how far before their shared waypoint it
     /// starts; `None` for the last leg. Planned for the highest groundspeed of the turn.
-    fn turn_after(&self, i: usize, ground: Velocity, wind: Velocity) -> Option<(Arc, f64)> {
+    fn turn_after(
+        &self,
+        i: usize,
+        ground: Velocity,
+        wind: Velocity,
+    ) -> Option<(Vec<Segment>, f64)> {
         let (leg, next) = (self.leg(i)?, self.leg(i + 1)?);
         let airspeed_mps = (ground - wind).speed_mps();
         let change = lnav::course_change_deg(leg.track_deg(), next.track_deg());
+        if change.abs() >= TEARDROP_FROM_DEG {
+            // The turn back covers the whole manoeuvre's tracks: it starts on the outbound line,
+            // whose angle the small turn out has just covered, and sweeps through the inbound.
+            let dir = change.signum();
+            let outbound = leg.track_deg() - dir * (lnav::TEARDROP_SWEEP_DEG - change.abs());
+            let sweep = dir * lnav::TEARDROP_SWEEP_DEG;
+            let speed_mps = lnav::max_groundspeed_in_turn(outbound, sweep, airspeed_mps, wind);
+            let radius_m = lnav::turn_radius_m(speed_mps, self.tuning.turn_bank_deg);
+            let Teardrop {
+                out,
+                outbound,
+                back,
+                anticipation_m,
+            } = lnav::teardrop(leg, next, radius_m);
+            let segments = vec![
+                Segment::Arc(out),
+                Segment::Line(outbound),
+                Segment::Arc(back),
+            ];
+            return Some((segments, anticipation_m));
+        }
         let speed_mps = lnav::max_groundspeed_in_turn(leg.track_deg(), change, airspeed_mps, wind);
-        Some(lnav::turn_arc(
+        let (arc, anticipation_m) = lnav::turn_arc(
             leg,
             next,
             speed_mps,
             self.tuning.turn_bank_deg,
             self.tuning.sharp_turn_bank_deg,
-        ))
+        );
+        Some((vec![Segment::Arc(arc)], anticipation_m))
     }
 
     /// The final leg, ending at the last waypoint.
@@ -171,12 +214,12 @@ impl Route {
     /// Continues after the pilot had control. A turn that was under way is dropped: the aircraft
     /// has moved off its arc, so it joins the active leg directly instead.
     pub fn resume(&mut self) {
-        self.turn = None;
+        self.turn.clear();
     }
 
-    /// True while flying the arc onto the active leg.
+    /// True while flying the turn onto the active leg (any part of a teardrop).
     pub fn is_turning(&self) -> bool {
-        self.turn.is_some()
+        !self.turn.is_empty()
     }
 
     /// The leg starting at waypoint `i`, or `None` past the end of the route.
@@ -195,11 +238,19 @@ impl Route {
         arc.guide(aircraft, self.tuning.lookahead_m(groundspeed_mps), lead)
     }
 
+    /// Guidance along one segment of a turn.
+    fn guide_segment(&self, segment: Segment, aircraft: Point, groundspeed_mps: f64) -> Guidance {
+        match segment {
+            Segment::Arc(arc) => self.guide_arc(arc, aircraft, groundspeed_mps),
+            Segment::Line(leg) => leg.guide(aircraft, self.tuning.lookahead_m(groundspeed_mps)),
+        }
+    }
+
     /// Guidance without moving on through the route: for watching outside GUIDED.
     pub fn preview(&self, aircraft: Point, ground: Velocity) -> Option<Guidance> {
         let lookahead_m = self.tuning.lookahead_m(ground.speed_mps());
-        match self.turn {
-            Some(arc) => Some(self.guide_arc(arc, aircraft, ground.speed_mps())),
+        match self.turn.first() {
+            Some(&segment) => Some(self.guide_segment(segment, aircraft, ground.speed_mps())),
             None => Some(self.leg(self.active)?.guide(aircraft, lookahead_m)),
         }
     }
@@ -219,25 +270,27 @@ impl Route {
     ) -> Option<Guidance> {
         let lookahead_m = self.tuning.lookahead_m(ground.speed_mps());
 
-        // `if let` copies the Arc out (it is `Copy`), so we may still change `self.turn` below.
-        if let Some(arc) = self.turn {
-            let g = self.guide_arc(arc, aircraft, ground.speed_mps());
+        // The turn's segments in order: each is flown until its end is passed. `&segment` copies
+        // the segment out (it is `Copy`), so `self.turn` may be changed below.
+        while let Some(&segment) = self.turn.first() {
+            let g = self.guide_segment(segment, aircraft, ground.speed_mps());
             if g.remaining_m > 0.0 {
                 return Some(g);
             }
-            self.turn = None;
+            self.turn.remove(0);
         }
 
         let leg = self.leg(self.active)?;
         let g = leg.guide(aircraft, lookahead_m);
         match self.turn_after(self.active, ground, wind) {
-            Some((arc, start_at_m)) => {
+            Some((segments, start_at_m)) => {
                 if g.remaining_m > start_at_m {
                     return Some(g);
                 }
                 self.active += 1;
-                self.turn = Some(arc);
-                Some(self.guide_arc(arc, aircraft, ground.speed_mps()))
+                let first = segments[0];
+                self.turn = segments;
+                Some(self.guide_segment(first, aircraft, ground.speed_mps()))
             }
             // The last leg has no turn after it: it ends when its waypoint is passed.
             None => {

@@ -195,7 +195,6 @@ pub fn lead_for_bank_deg(bank_deg: f64, gain_cd_per_rad: f64) -> f64 {
 pub fn turn_arc(a: Leg, b: Leg, speed_mps: f64, bank_deg: f64, sharp_bank_deg: f64) -> (Arc, f64) {
     let (t1, t2) = (a.track_deg(), b.track_deg());
     let change = course_change_deg(t1, t2);
-    let dir = change.signum();
     let anticipation_m = turn_anticipation_m(speed_mps, bank_deg, change);
     // Below the cap this is the planned radius; above it, smaller, but not below the sharp limit.
     let tangent_radius_m = anticipation_m / (change.abs() / 2.0).to_radians().tan();
@@ -203,15 +202,91 @@ pub fn turn_arc(a: Leg, b: Leg, speed_mps: f64, bank_deg: f64, sharp_bank_deg: f
         .min(turn_radius_m(speed_mps, bank_deg))
         .max(turn_radius_m(speed_mps, sharp_bank_deg.max(bank_deg)));
 
+    (
+        fly_by_arc(a, change, radius_m, anticipation_m),
+        anticipation_m,
+    )
+}
+
+/// The arc of `radius_m` turning `change_deg` at the end of leg `a`, starting `anticipation_m`
+/// before its waypoint, tangent to `a`.
+fn fly_by_arc(a: Leg, change_deg: f64, radius_m: f64, anticipation_m: f64) -> Arc {
+    let t1 = a.track_deg();
     let start = destination(a.to, t1 + 180.0, anticipation_m);
-    let center = destination(start, t1 + 90.0 * dir, radius_m);
-    let arc = Arc {
+    let center = destination(start, t1 + 90.0 * change_deg.signum(), radius_m);
+    Arc {
         center,
         radius_m,
         start_bearing_deg: bearing_deg(center, start),
-        sweep_deg: change,
+        sweep_deg: change_deg,
+    }
+}
+
+/// A teardrop's turn back onto the next leg. Its outbound angle is what is left of it after the
+/// corner: 60° for a full reversal, 90° for 150°. Its outbound line is `R·|tan(120°)|` ≈ 1.7 R
+/// long. In the simulator 210° took the plane 60% further from the waypoint (3.7 R outbound) for
+/// no better tracking, and 255° trailed the larger turn away by twice as much.
+pub const TEARDROP_SWEEP_DEG: f64 = 240.0;
+
+/// A corner too sharp for a fly-by arc (see `turn_arc`), flown as a teardrop instead:
+///
+/// ```text
+///          back (240°)           The aircraft comes up `inbound`, turns the other way onto
+///        .-----------.           `outbound` as it passes the waypoint W, flies out, and
+///       /             \          turns back through 240° onto the next leg's line before W.
+///      |   outbound  ↓ |         It then flies over W again, along the next leg.
+///       \   /        |
+///        `-/         |  next leg
+///   out → W          |
+///          ↑ inbound ↓
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Teardrop {
+    /// The small turn onto the outbound line, a fly-by of the waypoint.
+    pub out: Arc,
+    /// From the waypoint to where `back` starts.
+    pub outbound: Leg,
+    /// Ends on the next leg's line, `R·|tan(120°)|` before the waypoint, on its track.
+    pub back: Arc,
+    /// How far before the waypoint `out` starts.
+    pub anticipation_m: f64,
+}
+
+/// The teardrop for the corner from leg `a` onto leg `b` (above 180 - `TEARDROP_SWEEP_DEG` of
+/// course change, so its outbound angle is positive), with arcs of `radius_m`.
+pub fn teardrop(a: Leg, b: Leg, radius_m: f64) -> Teardrop {
+    let (t1, t2) = (a.track_deg(), b.track_deg());
+    let change = course_change_deg(t1, t2);
+    let dir = change.signum();
+    let waypoint = a.to;
+    let outbound_track = t1 - dir * (TEARDROP_SWEEP_DEG - change.abs());
+    let sweep = dir * TEARDROP_SWEEP_DEG;
+    // The arc tangent to the outbound line and to the next leg. Both lines pass through the
+    // waypoint; for a turn beyond 180° the tangent points lie ahead on the outbound line and
+    // behind the waypoint on the next leg, both this far from it.
+    let tangent_m = radius_m * (sweep.abs() / 2.0).to_radians().tan().abs();
+    let back_start = destination(waypoint, outbound_track, tangent_m);
+    let center = destination(back_start, outbound_track + 90.0 * dir, radius_m);
+    let back = Arc {
+        center,
+        radius_m,
+        start_bearing_deg: bearing_deg(center, back_start),
+        sweep_deg: sweep,
     };
-    (arc, anticipation_m)
+    let outbound = Leg {
+        from: waypoint,
+        to: back_start,
+    };
+    // A fly-by onto the outbound line, of at most 90° for corners from 150°.
+    let out_change = course_change_deg(t1, outbound_track);
+    let anticipation_m = radius_m * (out_change.abs() / 2.0).to_radians().tan();
+    let out = fly_by_arc(a, out_change, radius_m, anticipation_m);
+    Teardrop {
+        out,
+        outbound,
+        back,
+        anticipation_m,
+    }
 }
 
 /// The longest entry turn: `Arc::guide` can tell progress apart only up to 270°.
@@ -374,9 +449,10 @@ pub fn max_groundspeed_in_turn(
     if wind.speed_mps() == 0.0 {
         return ends;
     }
-    // How far into the turn the downwind track lies, in the direction of the turn.
-    let to_downwind = course_change_deg(from_deg, wind.track_deg()) * change_deg.signum();
-    if to_downwind >= 0.0 && to_downwind <= change_deg.abs() {
+    // How far into the turn the downwind track lies, in the direction of the turn, 0-360: a
+    // teardrop's turn is longer than 180°.
+    let to_downwind = ((wind.track_deg() - from_deg) * change_deg.signum()).rem_euclid(360.0);
+    if to_downwind <= change_deg.abs() {
         airspeed_mps + wind.speed_mps()
     } else {
         ends
@@ -746,5 +822,80 @@ mod tests {
             50.0,
         );
         assert!(g.course_deg > 0.0 && g.course_deg < 90.0);
+    }
+
+    /// Direction of travel at the end of `arc`: the tangent there.
+    fn end_track_deg(arc: &Arc) -> f64 {
+        wrap_360(bearing_deg(arc.center, arc.end()) + 90.0 * arc.sweep_deg.signum())
+    }
+
+    #[test]
+    fn teardrop_ends_on_the_next_leg_before_the_waypoint() {
+        let waypoint = destination(ORIGIN, 0.0, 1500.0);
+        let a = Leg {
+            from: ORIGIN,
+            to: waypoint,
+        };
+        // Right and left corners, up to a full reversal.
+        for change in [150.0, 165.0, 180.0, -150.0, -175.0] {
+            let b = Leg {
+                from: waypoint,
+                to: destination(waypoint, change, 1500.0),
+            };
+            let t = teardrop(a, b, 100.0);
+            // A full reversal may go either way (here left: `course_change_deg` gives -180).
+            let change = course_change_deg(a.track_deg(), b.track_deg());
+            let dir = change.signum();
+            // Out: a small turn the other way, at the waypoint, onto the outbound line.
+            assert_eq!(t.out.sweep_deg.signum(), -dir, "{change}°");
+            let out_angle = TEARDROP_SWEEP_DEG - change.abs();
+            assert!(
+                (t.out.sweep_deg.abs() - out_angle).abs() < 1e-6,
+                "{change}°"
+            );
+            let off_outbound = t.outbound.guide(t.out.end(), 1.0).cross_track_m;
+            assert!(
+                off_outbound.abs() < 0.5,
+                "{change}°: out ends {off_outbound:.2} m off"
+            );
+            // Back: the whole sweep the right way, from the outbound line onto the next leg.
+            assert!((t.back.sweep_deg - dir * TEARDROP_SWEEP_DEG).abs() < 1e-9);
+            let start = destination(t.back.center, t.back.start_bearing_deg, t.back.radius_m);
+            assert!(
+                offset_m(start, t.outbound.to)
+                    .0
+                    .hypot(offset_m(start, t.outbound.to).1)
+                    < 0.5
+            );
+            let on_b = b.guide(t.back.end(), 1.0);
+            assert!(
+                on_b.cross_track_m.abs() < 0.5,
+                "{change}°: {:.2} m off",
+                on_b.cross_track_m
+            );
+            let error = course_change_deg(end_track_deg(&t.back), b.track_deg());
+            assert!(
+                error.abs() < 0.5,
+                "{change}°: rolls out {error:.2}° off the next leg"
+            );
+            // Before the waypoint, by R·|tan(sweep / 2)|, so the aircraft flies over it again.
+            let before_m = on_b.remaining_m - b.length_m();
+            let expected_m = 100.0 * (TEARDROP_SWEEP_DEG / 2.0).to_radians().tan().abs();
+            assert!(
+                (before_m - expected_m).abs() < 1.0,
+                "{change}°: {before_m:.1} m before"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_past_180_passes_downwind() {
+        // Right from north through 210° covers 0-210°: downwind at 200° is 200° into it, which a
+        // -180..180 course change would have called 160° the other way.
+        let towards_200 = Velocity::wind_from(20.0, 6.0);
+        assert!((max_groundspeed_in_turn(0.0, 210.0, 20.0, towards_200) - 26.0).abs() < 1e-9);
+        // Left through 210° covers 360-150°, which does not include 90°.
+        let towards_90 = Velocity::wind_from(270.0, 6.0);
+        assert!(max_groundspeed_in_turn(0.0, -210.0, 20.0, towards_90) < 26.0);
     }
 }
