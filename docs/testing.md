@@ -233,3 +233,18 @@ No setting matches everything; the chosen one matches the wind teardrops and err
 pessimistic in calm air. Furthest from the waypoint in wind: 612/539/638 m (SITL 667/542/677 m).
 The limits of the simulator tests were reset to the new values plus a margin.
 
+Teardrop bank in wind, 2027-01-01, calibrated simulator, SITL reversal mission, 8 m/s from 300°.
+Off the planned path in the turn and furthest from the waypoint, for the three corners:
+
+| Teardrop turn back, at its fastest point | Off path | Extent |
+|------------------------------------------|----------|--------|
+| 25° (f70ab8e) | 48 / 17 / 63 m | 612 / 539 / 638 m |
+| 25°, straight line of at least 8 s | 43 / 17 / 51 m | 628 / 604 / 658 m |
+| 25°, at least 12 s | 36 / 17 / 44 m | 716 / 692 / 738 m |
+| **22.5°** (`teardrop_bank_deg`, chosen) | 35 / 16 / 29 m | 676 / 606 / 674 m |
+| 22.5°, at least 8 s | 35 / 16 / 29 m | 676 / 662 / 695 m |
+| 20° | 20 / 15 / 23 m | 768 / 689 / 766 m |
+
+The bank at the fastest point, not the short straight line, is what the plane cannot hold: a longer
+line buys less accuracy per meter of size than a lower bank. Calm air is unchanged (20°).
+

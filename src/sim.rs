@@ -400,9 +400,9 @@ mod tests {
             (165.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
             (177.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
             (180.0, Velocity::CALM, "calm", 32.0, 450.0, 15.0),
-            // Up to the sharp bank at the fastest point: trails more, 20% smaller than at 20°.
-            (150.0, tail, "8 m/s tail", 45.0, 650.0, 8.0),
-            (177.0, tail, "8 m/s tail", 45.0, 650.0, 8.0),
+            // Up to `teardrop_bank_deg` (22.5°) at the fastest point, 12% smaller than at 20°.
+            (150.0, tail, "8 m/s tail", 40.0, 720.0, 8.0),
+            (177.0, tail, "8 m/s tail", 40.0, 720.0, 8.0),
         ];
         println!("corner | wind       | in turn: off path, extent | after: worst, within 5 m from");
         for (change, wind, label, max_turn_m, max_extent_m, max_after_m) in cases {
@@ -483,8 +483,8 @@ mod tests {
         }
     }
 
-    /// The limits: as flown here when set, plus a margin. In wind this is the teardrops' known
-    /// weakness (SITL: 49/21/67 m off the planned path in the turn), to be improved.
+    /// The limits: as flown here when set, plus a margin. In wind the teardrops trailed SITL's
+    /// 25° turns by 49/21/67 m; at 22.5° they trail here by 35/16/29 m.
     #[test]
     fn sitl_route_as_flown_in_sitl() {
         let model = Model::default();
@@ -495,7 +495,7 @@ mod tests {
         // (corners, off the planned path in the turn per corner, furthest from the waypoint)
         let cases = [
             ("calm", &calm, [32.0, 35.0, 32.0], 450.0),
-            ("wind", &wind, [56.0, 25.0, 72.0], 700.0),
+            ("wind", &wind, [42.0, 22.0, 36.0], 720.0),
         ];
         for (label, corners, max_turn_m, max_extent_m) in cases {
             for (i, c) in corners.iter().enumerate() {

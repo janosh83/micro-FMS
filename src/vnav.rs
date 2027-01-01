@@ -121,6 +121,7 @@ mod tests {
         lookahead_s: 5.0,
         turn_bank_deg: 20.0,
         sharp_turn_bank_deg: 25.0,
+        teardrop_bank_deg: 25.0,
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
         min_alt_m: 30.0,

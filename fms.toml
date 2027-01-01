@@ -23,9 +23,12 @@ turn_bank_deg = 20.0
 # Corners sharper than 120° may not start their turn earlier (it would start absurdly early near a
 # U-turn), so their arc is tightened to still end on the next leg, banking up to this, degrees.
 # 25° covers corners up to about 131°; sharper ones end beside the next leg and rejoin it.
-# From 150° a corner is a teardrop instead, whose radius a tailwind may grow only until its
-# fastest point needs this bank. At least turn_bank_deg, and below max_bank_deg.
+# At least turn_bank_deg, and below max_bank_deg.
 sharp_turn_bank_deg = 25.0
+# From 150° a corner is flown as a teardrop instead. A tailwind grows its turn radius only until
+# its fastest point needs this bank, degrees. Higher keeps it smaller, but the SITL plane could not
+# hold 25° there (60 m off its path). At least turn_bank_deg, and below max_bank_deg.
+teardrop_bank_deg = 22.5
 # ArduPlane's GUIDED_P: centidegrees of bank per radian of course error. Change it here if the
 # parameter is changed on the aircraft.
 heading_gain = 5000.0

@@ -27,9 +27,12 @@ pub struct Tuning {
     /// to correct with.
     pub turn_bank_deg: f64,
     /// Bank allowed to tighten corners sharper than 120°, whose turns may not start earlier (see
-    /// `lnav::turn_arc`), and to keep teardrops small in a tailwind (see `turn_after`). At least
-    /// `turn_bank_deg`, below the bank limit.
+    /// `lnav::turn_arc`). At least `turn_bank_deg`, below the bank limit.
     pub sharp_turn_bank_deg: f64,
+    /// Bank a teardrop's turn may need at its fastest point, so a tailwind does not make it
+    /// ever larger (see `turn_after`). At least `turn_bank_deg`, below the bank limit. The SITL
+    /// plane, at 80% of the ideal turn rate, trailed 25° teardrops by 60 m (`docs/testing.md`).
+    pub teardrop_bank_deg: f64,
     /// The autopilot's heading controller gain, centidegrees of bank per radian of course error
     /// (ArduPlane's `GUIDED_P`). Used to lead the course on an arc.
     pub heading_gain: f64,
@@ -52,6 +55,7 @@ impl Default for Tuning {
             turn_bank_deg: 20.0,
             // Closes the gap at corners up to about 131°, leaving 5° below a 30° limit.
             sharp_turn_bank_deg: 25.0,
+            teardrop_bank_deg: 22.5,
             // ArduPlane's default GUIDED_P.
             heading_gain: 5000.0,
             descent_rate_mps: 3.0,
@@ -181,14 +185,11 @@ impl Route {
             let sweep = dir * lnav::TEARDROP_SWEEP_DEG;
             let speed_mps = lnav::max_groundspeed_in_turn(outbound, sweep, airspeed_mps, wind);
             // A teardrop's size grows with R, and a tailwind grows R. So the wind may only grow
-            // it until the fastest point of the turn needs the sharp bank; without wind, or
-            // against a slight one, it is the usual `turn_bank_deg` radius for the airspeed.
-            let sharp_bank_deg = self
-                .tuning
-                .sharp_turn_bank_deg
-                .max(self.tuning.turn_bank_deg);
+            // it until the fastest point of the turn needs `teardrop_bank_deg`; without wind,
+            // or against a slight one, it is the usual `turn_bank_deg` radius for the airspeed.
+            let teardrop_bank_deg = self.tuning.teardrop_bank_deg.max(self.tuning.turn_bank_deg);
             let radius_m = lnav::turn_radius_m(airspeed_mps, self.tuning.turn_bank_deg)
-                .max(lnav::turn_radius_m(speed_mps, sharp_bank_deg));
+                .max(lnav::turn_radius_m(speed_mps, teardrop_bank_deg));
             let Teardrop {
                 out,
                 outbound,
@@ -340,6 +341,7 @@ mod tests {
         lookahead_s: 5.0,
         turn_bank_deg: 35.0,
         sharp_turn_bank_deg: 35.0,
+        teardrop_bank_deg: 35.0,
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
         min_alt_m: 30.0,

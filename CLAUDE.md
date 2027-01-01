@@ -57,9 +57,11 @@ results. Add new test results there, not here.
 - From 150° (`route::TEARDROP_FROM_DEG`) a corner is a teardrop instead (`lnav::teardrop`): a fly-by
   turning away by `240° - Δ` at the waypoint, an outbound line of `R |tan 120°|` ≈ 1.7 R, and a 240°
   turn back that ends on the next leg's line before the waypoint, which is then flown over again.
-  Radius: `max(R(airspeed, turn_bank_deg), R(highest groundspeed of the 240°, sharp_turn_bank_deg))`,
-  so a tailwind grows it only until its fastest point needs the sharp bank (25°). A route's turn
-  is a list of segments (arc, line, arc) flown in order. The sweep was picked in the simulator.
+  Radius: `max(R(airspeed, turn_bank_deg), R(highest groundspeed of the 240°, teardrop_bank_deg))`,
+  so a tailwind grows it only until its fastest point needs `teardrop_bank_deg` (22.5°). A route's
+  turn is a list of segments (arc, line, arc) flown in order. Sweep and bank were picked in the
+  simulator: at 25° the SITL plane (80% of the turn rate) has no bank left and trails by ~60 m;
+  a minimum straight line before the turn back helped less than a lower bank.
 - Fly-by waypoints are never overflown: a waypoint's altitude is due where the turn after it starts.
 - Arcs are planned at 20° bank while ArduPlane may use 30°, leaving bank to correct with.
 - A position older than 2 s is not used: no commands are sent (ArduPlane keeps the last targets).
@@ -77,13 +79,11 @@ results. Add new test results there, not here.
 ## Known weaknesses
 
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
-- Teardrops are large: 435 m from the waypoint calm, 540-680 m with 8 m/s of wind in SITL. Mind the
-  geofence and line of sight. In that wind SITL trailed two of them by 49 and 67 m (calm: 19 m):
-  the out arc leaves little straight line, and the plane is still banked the other way when the
-  240° turn starts. `sim.rs` reproduces this (48/63 m) since it got a roll rate limit. Planning calm teardrops
-  at 25° too would save only ~40 m there, and the SITL-like plane (80% of the turn rate) trails
-  them by 55-60 m instead of ~20 m; recheck once the real plane is calibrated.
-  The CDU shows only the arc being flown, not the teardrop ahead.
+- Teardrops are large: 435 m from the waypoint calm in SITL, ~680 m with 8 m/s of wind in the
+  simulator at 22.5°. Mind the geofence and line of sight. In that wind they trail by up to 35 m
+  (simulator; SITL at 25° trailed by 67 m). Recheck `teardrop_bank_deg` once the real plane's turn
+  rate is known: a plane that turns better could use 25°. The 22.5° setting has not been flown in
+  SITL yet. The CDU shows only the arc being flown, not the teardrop ahead.
 - The plane trails arcs on the outside: SITL turned at ~80% of the ideal rate, plus roll-in lag.
   Calibrate on the real plane.
 
@@ -95,8 +95,7 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Teardrops in wind: a longer straight between the out arc and the turn back (a tighter out arc,
-  or a minimum line length), checked with `sitl_route_as_flown_in_sitl`; the CDU drawing them.
+- Teardrops: fly the 22.5° setting in SITL with wind; the CDU drawing them.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
