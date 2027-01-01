@@ -79,11 +79,10 @@ results. Add new test results there, not here.
 ## Known weaknesses
 
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
-- Teardrops are large: 435 m from the waypoint calm in SITL, ~680 m with 8 m/s of wind in the
-  simulator at 22.5°. Mind the geofence and line of sight. In that wind they trail by up to 35 m
-  (simulator; SITL at 25° trailed by 67 m). Recheck `teardrop_bank_deg` once the real plane's turn
-  rate is known: a plane that turns better could use 25°. The 22.5° setting has not been flown in
-  SITL yet. The CDU shows only the arc being flown, not the teardrop ahead.
+- Teardrops are large: 435 m from the waypoint calm, up to 722 m with 8 m/s of wind (SITL). Mind
+  the geofence and line of sight. In that wind they trail by up to 36 m (SITL at 22.5°; 67 m at
+  25°). Recheck `teardrop_bank_deg` once the real plane's turn rate is known: a plane that turns
+  better could use 25°. The CDU shows only the arc being flown, not the teardrop ahead.
 - The plane trails arcs on the outside: SITL turned at ~80% of the ideal rate, plus roll-in lag.
   Calibrate on the real plane.
 
@@ -95,7 +94,7 @@ Candidates next:
 - Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
   Fully deterministic replay would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Teardrops: fly the 22.5° setting in SITL with wind; the CDU drawing them.
+- Teardrops: the CDU drawing them. Then merge `reversals` into main.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).

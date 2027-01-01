@@ -248,3 +248,15 @@ Off the planned path in the turn and furthest from the waypoint, for the three c
 The bank at the fastest point, not the short straight line, is what the plane cannot hold: a longer
 line buys less accuracy per meter of size than a lower bank. Calm air is unchanged (20°).
 
+Flown in SITL, 2027-01-01 (`fms-0018.tlog`), same mission, 8 m/s from 300°, `teardrop_bank_deg`
+22.5°:
+
+| Corner | Off path in the turn | Extent | SITL at 25° | Simulator at 22.5° |
+|--------|----------------------|--------|-------------|--------------------|
+| 180° at WP1 | 26 m | 722 m | 49 m, 667 m | 35 m, 676 m |
+| 150° at WP2 | 20 m | 608 m | 21 m, 542 m | 16 m, 606 m |
+| 165° at WP3 | 36 m | 712 m | 67 m, 677 m | 29 m, 674 m |
+
+The bad corners trail by about half as much as at 25°, and the teardrops are 35-55 m larger. The
+simulator's prediction was within 9 m; it puts the teardrops ~45 m closer to the waypoint than SITL.
+
