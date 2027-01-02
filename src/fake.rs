@@ -118,6 +118,8 @@ pub struct Rig {
     pub used_mah: f64,
     /// The altitude a second ago, for the climb rate.
     last_alt_m: f64,
+    /// ArduPilot's home, as the mission's item 0 gives it: where the plane starts.
+    pub home: Option<Point>,
     requests: Receiver<Request>,
     web: watch::Receiver<Snapshot>,
     start: Instant,
@@ -149,6 +151,7 @@ pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_
     let control = Control::new(link, me, 1, Settings::default(), requests_tx, web_tx);
     // Read before `plane` moves into the rig.
     let last_alt_m = plane.alt_m;
+    let home = Some(plane.position);
     let rig = Rig {
         plane,
         model: Model::default(),
@@ -162,6 +165,7 @@ pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_
         current_per_climb_a: 4.0,
         used_mah: 0.0,
         last_alt_m,
+        home,
         requests,
         web,
         start: Instant::now(),
@@ -236,6 +240,7 @@ impl Rig {
                     waypoints: self.mission.clone(),
                     skipped: Vec::new(),
                     no_altitude: Vec::new(),
+                    home: self.home,
                 })),
                 Request::Params => Event::Params(Ok(self.params)),
             };
@@ -639,6 +644,61 @@ mod tests {
             "{:?}",
             rig.notes()
         );
+    }
+
+    #[test]
+    fn the_reserve_is_noted_on_engaging_and_warned_about_in_the_hold() {
+        // The square back to the start (home): 141 s at 12 A, about 470 mAh. Of 1500 mAh,
+        // 375 mAh (25%) to keep: about 650 mAh, some 3 minutes, for the hold.
+        let square = vec![
+            wp(0.0, 800.0, 100.0),
+            wp(45.0, 800.0 * 2f64.sqrt(), 100.0),
+            wp(90.0, 800.0, 100.0),
+            wp(0.0, 0.0, 100.0),
+        ];
+        let link = FakeLink::default();
+        let mut level = plane();
+        level.alt_m = 100.0;
+        let (mut control, mut rig) = rig(&link, level, square);
+        rig.params.battery.capacity_mah = Some(1500.0);
+        control.request_params_check();
+        // A second for the battery's first report, then GUIDED.
+        rig.run(&mut control, &link, 1.0);
+        rig.set_guided(true);
+        let battery_notes = |rig: &Rig| -> Vec<String> {
+            rig.notes()
+                .into_iter()
+                .filter(|n| n.contains("Battery: ") && n.contains("mAh left at home"))
+                .collect()
+        };
+        rig.run(&mut control, &link, 1.0);
+        let on_engaging = battery_notes(&rig);
+        println!("{on_engaging:?}");
+        assert_eq!(on_engaging.len(), 1);
+        // Still the 10 A setting: 375 mAh to keep, hold (1500 - 375 - ~400) mAh at 10 A.
+        assert!(
+            on_engaging[0].starts_with("Battery: ")
+                && on_engaging[0].contains("reserve 375 mAh (25%): hold up to 4 min"),
+            "{on_engaging:?}"
+        );
+        // The hold runs it down: one warning, when the reserve is reached.
+        let mut warned_at = None;
+        for _ in 0..800 {
+            rig.run(&mut control, &link, 0.5);
+            if warned_at.is_none() && battery_notes(&rig).len() > 1 {
+                warned_at = Some(rig.t_s);
+            }
+        }
+        let notes = battery_notes(&rig);
+        println!(
+            "{notes:?}, warned at {warned_at:?} s, {:.0} mAh used",
+            rig.used_mah
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].starts_with("WARNING: Battery: "), "{notes:?}");
+        let warned_at = warned_at.unwrap();
+        // 1125 mAh (1500 less the reserve) at 12 A is 337 s; a little less with the way home.
+        assert!((warned_at - 337.0).abs() < 20.0, "{warned_at}");
     }
 
     #[test]

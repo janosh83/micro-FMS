@@ -33,6 +33,7 @@ Plane on the ground, propeller off or motor disarmed. Pi wired to a TELEM port.
 | Failsafe check at startup | No `WARNING:` lines: `FS_LONG_ACTN = 1`, `THR_FAILSAFE = 1`, `MAV_GCS_SYSID` not covering 1 | |
 | Guided commands check at startup | "Guided commands: present (GUIDED_P ...)" and no `WARNING:`: the firmware has the commands, and `GUIDED_P`, `TECS_SINK_MAX`, `TECS_CLMB_MAX` match `heading_gain`, `sink_limit_mps`, `climb_limit_mps`, `ROLL_LIMIT_DEG` is at least `max_bank_deg` | |
 | Battery check at startup | "Battery: monitor N, capacity ... mAh" with the pack's capacity, no `WARNING:` (SITL: 4, 3300) | |
+| Battery failsafe | ArduPilot's `BATT_LOW_MAH` / `BATT_FS_LOW_ACT` set (RTL): the FMS only warns | |
 | Airspeed check at startup | "Airspeed: cruise ... m/s, range ...-... m/s" with the real plane's values (SITL: 22, 10-30); no `WARNING:` for the mission's speeds | |
 | Plan uploaded from QGroundControl, GUIDED selected on the ground | "Mission: N route waypoints, altitudes ..." as planned; "Altitudes not checked ...: not flying yet" if the altitudes change | |
 | Guided commands accepted (GUIDED on the ground, GPS fix) | No "... refused" note | |
@@ -77,7 +78,7 @@ control after the step.
 | 4.10 | Teardrop in wind | Up to ~720 m out, within ~36 m (SITL, 8 m/s) | |
 | 4.11 | Speed changes: a leg at a slow speed (e.g. 16 m/s), then a turn onto a fast one (e.g. 28 m/s), within `AIRSPEED_MIN`..`MAX` | "airspeeds: ..." when the plan loads, no "refused"; slows down within 1 m/s in ~13 s, speeds up in ~11 s (SITL); the speed-up turn within ~20 m (SITL 18 m); cruise again after leaving GUIDED | |
 | 4.12 | RC loss in GUIDED, high up | RTL about 5 s after the loss; FMS: "Not GUIDED: FMS only watches" | |
-| 4.13 | A route of several legs, calm if possible | "Cruise current: ... A" after two minutes of level flight: put it in `fms.toml` (`battery.cruise_current_a`) and compare the predicted "mAh left" at the end with ArduPilot's; a "WPn reached" note per waypoint; from the start within ~2%, legs within ~3% once the wind is settled (SITL). Keep the log: it calibrates the predictions | |
+| 4.13 | A route of several legs, calm if possible | On engaging "Battery: ... mAh left at home after the route and the way back ...: hold up to N min", no battery `WARNING:`; "Cruise current: ... A" after two minutes of level flight: put it in `fms.toml` (`battery.cruise_current_a`) and compare the predicted "mAh left" at the end with ArduPilot's; a "WPn reached" note per waypoint; from the start within ~2%, legs within ~3% once the wind is settled (SITL). Keep the log: it calibrates the predictions | |
 
 Not to provoke in flight, checked in SITL only: position lost (the FMS stops commanding after 2 s,
 ArduPlane keeps the last targets), a ground station lost (`FS_GCS_ENABL`).

@@ -12,7 +12,7 @@ use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
-use crate::predict::{self, AirspeedRatio, CruiseCurrent, Energy, EtaCheck};
+use crate::predict::{self, AirspeedRatio, CruiseCurrent, Energy, EtaCheck, Reserve};
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -60,6 +60,10 @@ const MIN_FLYING_AIRSPEED_MPS: f64 = 10.0;
 const LEVEL_CLIMB_MPS: f64 = 0.5;
 const LEVEL_FOR: Duration = Duration::from_secs(5);
 
+/// A reserve found short is met again only when the hold could last this long: so a prediction
+/// wavering about the reserve is not noted at every tick.
+const RESERVE_MET_AGAIN_S: f64 = 60.0;
+
 /// `'a` is a lifetime: `Control` borrows the connection and must not outlive it. `C` is any
 /// connection type (TCP, UDP, serial); the compiler makes a version of `Control` for the one used.
 pub struct Control<'a, C: MavConnection<MavMessage>> {
@@ -87,6 +91,11 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     cruise_current: CruiseCurrent,
     /// `BATT_CAPACITY`, from the parameter check.
     capacity_mah: Option<f64>,
+    /// `reserve_percent` from `fms.toml`, as a share.
+    reserve: f64,
+    /// Whether the battery was short of the reserve when last judged; `None` until judged after
+    /// an engage.
+    reserve_short: Option<bool>,
     phase_name: &'static str,
     /// Set while the position is too old, so the loss and the return are reported once each.
     position_lost: bool,
@@ -134,6 +143,8 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             level_since: None,
             cruise_current: CruiseCurrent::new(settings.battery),
             capacity_mah: None,
+            reserve: settings.battery.reserve_percent / 100.0,
+            reserve_short: None,
             position_lost: false,
             waiting_for_position: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
@@ -342,6 +353,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     used_mah: f64::from(b.current_consumed),
                     current_a: self.cruise_current.current_a(),
                     capacity_mah: self.capacity_mah,
+                    reserve: self.reserve,
                 });
                 self.fms.set_energy(energy);
             }
@@ -390,6 +402,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         if self.guided && plan.waypoints.is_empty() {
             self.note("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
         }
+        self.fms.set_home(plan.home);
         if self.fms.set_plan(plan.waypoints) {
             self.note("Plan changed");
             if self.guided {
@@ -478,6 +491,41 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
+    /// Notes the battery reserve: on engaging, whatever it is; after that, when it becomes short
+    /// and when it is met again.
+    fn watch_reserve(&mut self, reserve: Option<Reserve>) {
+        let Some(r) = reserve else {
+            return;
+        };
+        let short = match self.reserve_short {
+            // Short until a minute of hold is possible again.
+            Some(true) => r.hold_s < RESERVE_MET_AGAIN_S,
+            _ => r.is_short(),
+        };
+        let line = format!(
+            "{:.0} mAh left at home after the route and the way back, reserve {:.0} mAh ({:.0}%)",
+            r.at_home_mah,
+            r.reserve_mah,
+            self.reserve * 100.0
+        );
+        let message = match (self.reserve_short, short) {
+            (None, false) => Some(format!("Battery: {line}: hold up to {}", minutes(r.hold_s))),
+            (None | Some(false), true) => Some(format!(
+                "WARNING: Battery: {line}, {:.0} mAh short: shorten the route or come back",
+                r.reserve_mah - r.at_home_mah
+            )),
+            (Some(true), false) => Some(format!(
+                "Battery: the reserve is met again, {line}: hold up to {}",
+                minutes(r.hold_s)
+            )),
+            (Some(false), false) | (Some(true), true) => None,
+        };
+        self.reserve_short = Some(short);
+        if let Some(message) = message {
+            self.note(message);
+        }
+    }
+
     fn engage(&mut self, now: Instant) {
         // `match` is an expression: each arm gives the message, noted once below.
         let engage = self.fms.engage(self.fresh_nav(now));
@@ -511,6 +559,9 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         self.leg_check = self.eta_check.clone();
         if matches!(engage, Engage::Started { .. } | Engage::Resumed { .. }) {
             self.check_altitudes(nav);
+            // Judged afresh, and noted either way.
+            self.reserve_short = None;
+            self.watch_reserve(nav.and_then(|n| self.fms.reserve(n)));
         }
     }
 
@@ -596,24 +647,36 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 self.connection.send(&self.me, &speed)?;
             }
         }
-        // Time to the next waypoint and to the end of the route.
-        let eta = self
-            .fms
-            .predict(nav)
-            .and_then(|p| {
-                let next = p.waypoints.first()?;
+        // Time to the next waypoint and to the end of the route; predicted once a tick, as the
+        // reserve needs it too.
+        let prediction = self.fms.predict(nav);
+        let reserve = match &prediction {
+            Some(p) => p.reserve(),
+            None => self.fms.reserve(nav),
+        };
+        self.watch_reserve(reserve);
+        let hold = reserve.map_or(String::new(), |r| {
+            format!(", hold {}", minutes(r.hold_s.max(0.0)))
+        });
+        let eta = match &prediction {
+            Some(p) => p.waypoints.first().map(|next| {
                 // At the end: what is left, else what is used.
                 let battery = match (p.left_mah(), p.used_mah()) {
                     (Some(left), _) => format!(", {left:.0} mAh left"),
                     (None, Some(used)) => format!(", {used:.0} mAh used"),
                     (None, None) => String::new(),
                 };
-                Some(format!(
-                    " | WP{} in {:3.0} s, end {:4.0} s{battery}",
+                format!(
+                    " | WP{} in {:3.0} s, end {:4.0} s{battery}{hold}",
                     next.index, next.time_s, p.time_s
-                ))
-            })
-            .unwrap_or_default();
+                )
+            }),
+            // In the hold: how much longer it may last.
+            None => {
+                reserve.map(|r| format!(" | hold {} to the reserve", minutes(r.hold_s.max(0.0))))
+            }
+        }
+        .unwrap_or_default();
         println!(
             "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m{}{eta} | {status}",
             if self.guided { "CMD" } else { "   " },
@@ -703,5 +766,14 @@ fn phase_label(phase: &Phase) -> String {
             r.leg_count()
         ),
         _ => format!("{:<16}", phase.name()),
+    }
+}
+
+/// "12 min", or "45 s" under two minutes.
+fn minutes(s: f64) -> String {
+    if s < 120.0 {
+        format!("{s:.0} s")
+    } else {
+        format!("{:.0} min", s / 60.0)
     }
 }

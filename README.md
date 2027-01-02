@@ -91,6 +91,28 @@ two minutes. Once two minutes are in, the event log says it once: `Cruise curren
 minutes' average in level flight`, the value to put in `fms.toml`. Climbs take more and descents
 less; only the level current is predicted with, so a route mostly climbing is predicted short.
 
+After the route, the FMS keeps `reserve_percent` of the capacity (25%) for landing, and counts
+the way home: straight from the last waypoint to ArduPilot's home (the mission's item 0), at
+cruise airspeed in the current wind, as an RTL would fly it. On engaging it notes what that
+leaves, and how long the hold at the end may last:
+
+```
+Battery: 2582 mAh left at home after the route and the way back, reserve 825 mAh (25%): hold up to 9 min
+```
+
+When less than the reserve would be left, on engaging or later in flight (a higher current, a
+headwind, a long hold), it warns once:
+
+```
+WARNING: Battery: 700 mAh left at home after the route and the way back, reserve 825 mAh (25%), 125 mAh short: shorten the route or come back
+```
+
+and once more when it is met again, with a minute of hold to spare. The console line shows the
+hold time too (`hold 9 min`); in the hold, what is left of it (`hold 56 s to the reserve`). The
+hold is taken at the level current: its bank costs a little more. The FMS only warns: coming
+back is the pilot's call, as is ArduPilot's own battery failsafe (`BATT_LOW_MAH`,
+`BATT_FS_LOW_ACT`), which should stay set.
+
 Each waypoint reached (where the route moves on, at its turn) is noted in the event log against
 the predictions, for calibrating them on the real plane:
 
@@ -216,7 +238,7 @@ refused command and a new plan are handled, and that the square is flown as in `
 ## Settings
 
 `fms.toml` holds the tuning (bank limits, lookahead, `GUIDED_P`, descent rate, minimum altitude),
-the cruise current the battery predictions start from, the web address and the flight log directory. Every key is documented in the file. Keys left out take the defaults, which are the
+the cruise current the battery predictions start from and the reserve to land with, the web address and the flight log directory. Every key is documented in the file. Keys left out take the defaults, which are the
 values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
 The FMS reads the file at startup, so restart it after a change.
 

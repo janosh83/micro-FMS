@@ -442,6 +442,14 @@ and samples just after levelling off gave 12.0 A (fms-0041). Sampling in GUIDED 
 level, fixed both. Through the fake connection (12 A level, 4 A more per m/s of climb): 12.0 A
 noted, 12.07 A after a minute (the climbs' slow tail).
 
+The reserve, in SITL with `reserve_percent = 70` (a settings file of its own), so that the hold
+runs into it (fms-0044): on engaging "2582 mAh left at home after the route and the way back,
+reserve 2310 mAh (70%): hold up to 98 s" (at the 10 A setting). In the hold, at 11.4 A measured,
+the time left counted down from 56 s, and the one warning came 270 s after engaging, with
+969 mAh used. The reserve and the way home from the hold (~200 m) leave 961 mAh: 8 mAh off.
+Through the fake connection, 1500 mAh at 12 A: hold up to 4 min on engaging, the warning at
+331.5 s (337 s by hand, without the way home).
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

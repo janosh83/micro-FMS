@@ -135,6 +135,12 @@ impl Settings {
             0.1,
             300.0,
         );
+        check(
+            "battery.reserve_percent",
+            self.battery.reserve_percent,
+            0.0,
+            90.0,
+        );
         if let Err(e) = self.web_address.parse::<std::net::SocketAddr>() {
             problems.push(format!(
                 "web_address = \"{}\" is not address:port ({e})",

@@ -48,3 +48,6 @@ min_alt_m = 30.0
 # flight (BATTERY_STATUS, about two minutes' average) and predicts the charge used with that.
 # 10 A is typical of a 1.5-2 m electric trainer on 4S; set it to what the plane draws.
 cruise_current_a = 10.0
+# Percent of the capacity (BATT_CAPACITY) to land with. The FMS warns when less would be left
+# after the route and the way home, and says how long the hold at the end may last.
+reserve_percent = 25.0

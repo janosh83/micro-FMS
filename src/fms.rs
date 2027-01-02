@@ -9,8 +9,8 @@
 //! engage starts the new plan. While the pilot has control, nothing moves on.
 //! Each phase carries its own VNAV, so altitude is commanded alongside the course.
 
-use crate::lnav::{self, Guidance, Orbit, Point, Velocity};
-use crate::predict::{self, Energy, Prediction, VerticalStart};
+use crate::lnav::{self, Guidance, Leg, Orbit, Point, Velocity};
+use crate::predict::{self, Energy, Prediction, Reserve, VerticalStart};
 use crate::route::{Route, Tuning, Waypoint};
 use crate::vnav::{self, Vnav};
 
@@ -101,6 +101,8 @@ pub struct Fms {
     airspeed_ratio: f64,
     /// The battery now, for the predictions; `None` while `BATTERY_STATUS` has not said.
     energy: Option<Energy>,
+    /// ArduPilot's home, for the way back after the route.
+    home: Option<Point>,
 }
 
 impl Fms {
@@ -112,6 +114,7 @@ impl Fms {
             cruise_mps: None,
             airspeed_ratio: 1.0,
             energy: None,
+            home: None,
         }
     }
 
@@ -131,6 +134,53 @@ impl Fms {
     /// The battery now, for the predictions.
     pub fn set_energy(&mut self, energy: Option<Energy>) {
         self.energy = energy;
+    }
+
+    /// ArduPilot's home position, from the mission.
+    pub fn set_home(&mut self, home: Option<Point>) {
+        self.home = home;
+    }
+
+    /// True cruise airspeed: `AIRSPEED_CRUISE` by the measured ratio, else the current one.
+    fn cruise_true_mps(&self, nav: Nav) -> f64 {
+        // `unwrap_or_else` runs the closure only if needed, unlike `unwrap_or`, which takes a
+        // value computed beforehand.
+        self.cruise_mps
+            .map(|c| c * self.airspeed_ratio)
+            .unwrap_or_else(|| (nav.ground - nav.wind).speed_mps())
+    }
+
+    /// `prediction` with the battery and the way home from `from`, where known.
+    fn with_battery(&self, prediction: Prediction, from: Point, nav: Nav) -> Prediction {
+        let prediction = match self.energy {
+            Some(energy) => prediction.with_energy(energy),
+            None => prediction,
+        };
+        match self.home {
+            Some(home) => {
+                let leg = Leg { from, to: home };
+                let gs = lnav::groundspeed_on_track(
+                    leg.track_deg(),
+                    self.cruise_true_mps(nav),
+                    nav.wind,
+                );
+                prediction.with_way_home(leg.length_m(), gs)
+            }
+            None => prediction,
+        }
+    }
+
+    /// What the battery allows after the route: enroute from the prediction; in the hold, from
+    /// now (its `hold_s` is how much longer it may last). `None` unless the battery, its
+    /// capacity and home are known.
+    pub fn reserve(&self, nav: Nav) -> Option<Reserve> {
+        match &self.phase {
+            Phase::Enroute { .. } => self.predict(nav)?.reserve(),
+            Phase::Hold { orbit, .. } => self
+                .with_battery(Prediction::default(), orbit.center, nav)
+                .reserve(),
+            Phase::Standby => None,
+        }
     }
 
     /// True airspeed per equivalent airspeed, as measured, for the predictions.
@@ -216,12 +266,7 @@ impl Fms {
         // The mission's and ArduPlane's airspeeds are equivalent airspeeds: made true by the
         // measured ratio. The current airspeed (groundspeed - wind) is true already.
         let ratio = self.airspeed_ratio;
-        // `unwrap_or_else` runs the closure only if needed, unlike `unwrap_or`, which takes a
-        // value computed beforehand.
-        let cruise_mps = self
-            .cruise_mps
-            .map(|c| c * ratio)
-            .unwrap_or_else(|| (nav.ground - nav.wind).speed_mps());
+        let cruise_mps = self.cruise_true_mps(nav);
         let path = route.path_ahead(nav.position, nav.ground, nav.wind);
         // The closure borrows `self.plan`; `move` is not needed, as it is used right here.
         let airspeed_on_leg = |leg: usize| {
@@ -236,11 +281,9 @@ impl Fms {
             tuning: self.tuning,
         };
         let prediction = predict::predict(&path, airspeed_on_leg, nav.wind, Some(vertical));
-        // `match` on the battery: with it if known, as it is otherwise.
-        Some(match self.energy {
-            Some(energy) => prediction.with_energy(energy),
-            None => prediction,
-        })
+        // Home from the route's last waypoint.
+        let end = self.plan.last()?.point;
+        Some(self.with_battery(prediction, end, nav))
     }
 
     /// The waypoints ahead whose altitude the aircraft is predicted to miss by more than

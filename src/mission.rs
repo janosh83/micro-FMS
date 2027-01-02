@@ -28,6 +28,8 @@ pub struct Plan {
     pub skipped: Vec<(u16, MavCmd)>,
     /// Sequence numbers of waypoints whose altitude could not be used (terrain frames).
     pub no_altitude: Vec<u16>,
+    /// ArduPilot's home position (item 0), if the mission had one with a position.
+    pub home: Option<Point>,
 }
 
 const NO_REPLY: &str = "no reply from the aircraft";
@@ -99,13 +101,17 @@ pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
         waypoints: Vec::new(),
         skipped: Vec::new(),
         no_altitude: Vec::new(),
+        home: None,
     };
     // On ArduPilot item 0 is always the home position, not part of the route. Its altitude is
     // above sea level, which turns other absolute altitudes into heights above home.
-    let home_amsl_m = items
-        .iter()
-        .find(|item| item.seq == 0)
-        .map(|home| f64::from(home.z));
+    let home = items.iter().find(|item| item.seq == 0);
+    let home_amsl_m = home.map(|home| f64::from(home.z));
+    // Before ArduPilot has a fix, home is 0,0.
+    plan.home = home.filter(|h| h.x != 0 || h.y != 0).map(|h| Point {
+        lat: f64::from(h.x) / 1e7,
+        lon: f64::from(h.y) / 1e7,
+    });
     // The airspeed set by the last speed change so far.
     let mut speed = None;
     for item in items.iter().filter(|item| item.seq != 0) {
@@ -201,6 +207,12 @@ mod tests {
                 (4, MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH)
             ]
         );
+        // Home is kept apart, for the way back.
+        let home = p.home.unwrap();
+        assert!((home.lat + 35.36).abs() < 1e-6 && (home.lon - 149.16).abs() < 1e-6);
+        // Before ArduPilot has a fix it is 0,0: no home.
+        let no_fix = plan(&[item(0, MavCmd::MAV_CMD_NAV_WAYPOINT, 0.0, 0.0)]);
+        assert_eq!(no_fix.home, None);
     }
 
     #[test]

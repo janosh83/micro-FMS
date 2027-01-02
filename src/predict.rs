@@ -57,6 +57,9 @@ const CURRENT_SAMPLES: u32 = 120;
 pub struct BatterySettings {
     /// Current in level flight at cruise, A: used until it is measured in flight.
     pub cruise_current_a: f64,
+    /// Share of the capacity to land with, percent: what must be left at home after the route
+    /// and the way back.
+    pub reserve_percent: f64,
 }
 
 impl Default for BatterySettings {
@@ -64,6 +67,8 @@ impl Default for BatterySettings {
         BatterySettings {
             // Typical of a 1.5-2 m electric trainer on 4S at cruise; not yet measured on ours.
             cruise_current_a: 10.0,
+            // A LiPo lands with a quarter left: it lasts longer, and leaves room for a go-around.
+            reserve_percent: 25.0,
         }
     }
 }
@@ -107,6 +112,8 @@ pub struct Energy {
     pub current_a: f64,
     /// The battery's capacity (`BATT_CAPACITY`), if known.
     pub capacity_mah: Option<f64>,
+    /// Share of the capacity to keep, 0-1 (`BatterySettings::reserve_percent`).
+    pub reserve: f64,
 }
 
 impl Energy {
@@ -216,6 +223,34 @@ pub struct Prediction {
     pub vertical: Vec<VerticalPoint>,
     /// The battery at the start, if known (`with_energy`).
     pub energy: Option<Energy>,
+    /// From the end of the route straight home, if home is known (`with_way_home`).
+    pub way_home: Option<WayHome>,
+}
+
+/// The way from the route's last waypoint straight home, at cruise airspeed in the current wind:
+/// what an RTL after the route would fly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WayHome {
+    pub distance_m: f64,
+    pub time_s: f64,
+}
+
+/// What the battery allows after the route.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reserve {
+    /// Charge left on getting home after the route, mAh.
+    pub at_home_mah: f64,
+    /// What should be left then, mAh.
+    pub reserve_mah: f64,
+    /// How long the hold at the end may last before the charge left is only enough for the way
+    /// home and the reserve: negative when it is short already.
+    pub hold_s: f64,
+}
+
+impl Reserve {
+    pub fn is_short(&self) -> bool {
+        self.at_home_mah < self.reserve_mah
+    }
 }
 
 impl Prediction {
@@ -236,6 +271,31 @@ impl Prediction {
     /// Charge left at the end of the route, mAh, if the capacity is known.
     pub fn left_mah(&self) -> Option<f64> {
         Some(self.energy?.capacity_mah? - self.used_mah()?)
+    }
+
+    /// The way home after the route: `distance_m` at `groundspeed_mps`.
+    pub fn with_way_home(mut self, distance_m: f64, groundspeed_mps: f64) -> Self {
+        self.way_home = Some(WayHome {
+            distance_m,
+            time_s: distance_m / groundspeed_mps.max(MIN_GROUNDSPEED_MPS),
+        });
+        self
+    }
+
+    /// The reserve after the route and the way home: needs the capacity and home. The hold is
+    /// taken at the level current (its bank costs a little more).
+    pub fn reserve(&self) -> Option<Reserve> {
+        let energy = self.energy?;
+        let home_mah = energy.current_a * self.way_home?.time_s / 3.6;
+        let at_home_mah = self.left_mah()? - home_mah;
+        let reserve_mah = energy.capacity_mah? * energy.reserve;
+        // mAh for an A is 1/3.6 per second, so seconds are mAh × 3.6 / A.
+        let hold_s = (at_home_mah - reserve_mah) * 3.6 / energy.current_a.max(0.1);
+        Some(Reserve {
+            at_home_mah,
+            reserve_mah,
+            hold_s,
+        })
     }
 }
 
@@ -422,6 +482,7 @@ pub fn predict(
         time_s,
         vertical,
         energy: None,
+        way_home: None,
     }
 }
 
@@ -772,6 +833,7 @@ mod tests {
             used_mah: 500.0,
             current_a: 10.0,
             capacity_mah: Some(5000.0),
+            reserve: 0.25,
         });
         // 10 A for 3 minutes is 500 mAh.
         let used: Vec<f64> = prediction
@@ -784,6 +846,39 @@ mod tests {
         assert_eq!(prediction.left_mah(), Some(2500.0));
         let unknown = Prediction::default();
         assert_eq!((unknown.used_mah(), unknown.left_mah()), (None, None));
+        // No home: no reserve.
+        assert_eq!(prediction.reserve(), None);
+        // 3600 m home at 20 m/s: 180 s at 10 A, 500 mAh. 2000 mAh at home, 1250 mAh to keep:
+        // 750 mAh for the hold, 270 s at 10 A.
+        let r = prediction.with_way_home(3600.0, 20.0).reserve().unwrap();
+        assert_eq!(
+            r,
+            Reserve {
+                at_home_mah: 2000.0,
+                reserve_mah: 1250.0,
+                hold_s: 270.0
+            }
+        );
+        assert!(!r.is_short());
+    }
+
+    #[test]
+    fn a_route_too_long_for_the_battery_is_short_of_the_reserve() {
+        // 10 A for 20 minutes is 3333 mAh: with 500 used, 1167 left of 5000, 1250 to keep.
+        let p = Prediction {
+            time_s: 1200.0,
+            ..Prediction::default()
+        }
+        .with_energy(Energy {
+            used_mah: 500.0,
+            current_a: 10.0,
+            capacity_mah: Some(5000.0),
+            reserve: 0.25,
+        })
+        .with_way_home(0.0, 20.0);
+        let r = p.reserve().unwrap();
+        assert!(r.is_short());
+        assert!(r.hold_s < 0.0);
     }
 
     #[test]
