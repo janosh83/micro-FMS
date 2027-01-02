@@ -232,27 +232,20 @@ impl Route {
     /// For each waypoint not yet reached, (waypoint index, meters along the route from the
     /// aircraft to where its altitude should be reached). That is where the turn after it
     /// starts, since a fly-by waypoint is never overflown; for the last waypoint, the waypoint
-    /// itself. Measured along the legs, so a turn in progress is not exact. Empty once finished.
+    /// itself. Measured along the path, round the turns (see `path_ahead`). Empty once finished.
     pub fn distances_ahead(
         &self,
         aircraft: Point,
         ground: Velocity,
         wind: Velocity,
     ) -> Vec<(usize, f64)> {
-        let mut ahead = Vec::new();
-        let Some(leg) = self.leg(self.active) else {
-            return ahead;
-        };
-        // Distance to each waypoint itself; the lookahead does not change it, so any will do.
-        let mut to_waypoint = leg.guide(aircraft, 1.0).remaining_m.max(0.0);
-        for i in self.active..self.leg_count() {
-            if i > self.active {
-                to_waypoint += self.leg(i).map_or(0.0, |l| l.length_m());
-            }
-            let turn_start = self.turn_after(i, ground, wind).map_or(0.0, |(_, d)| d);
-            ahead.push((i + 1, (to_waypoint - turn_start).max(0.0)));
-        }
-        ahead
+        // `into_iter` consumes the Vec, `map` transforms each item, `collect` builds the new
+        // Vec: like `[(w.index, w.sequence_m) for w in ...]` in Python.
+        self.path_ahead(aircraft, ground, wind)
+            .waypoints
+            .into_iter()
+            .map(|w| (w.index, w.sequence_m))
+            .collect()
     }
 
     /// The path still to fly, as the route would fly it from `aircraft`: what is left of a turn
@@ -609,9 +602,12 @@ mod tests {
         // Waypoint 1 is a 90° fly-by corner: its turn starts one radius (32.8 m) before it.
         assert_eq!(ahead[0].0, 1);
         assert!((ahead[0].1 - (100.0 - 32.8)).abs() < 0.1);
-        // The last waypoint itself: 100 m plus the eastbound leg, 0.01° of longitude at 49° N.
+        // The last waypoint itself: 100 m plus the eastbound leg, less what the arc cuts off
+        // the corner (2R - πR/2).
+        let radius = radius();
+        let cut = 2.0 * radius - radius * std::f64::consts::FRAC_PI_2;
         assert_eq!(ahead[1].0, 2);
-        assert!((ahead[1].1 - 100.0 - 730.3).abs() < 0.5);
+        assert!((ahead[1].1 - (100.0 + EAST_LEG_M - cut)).abs() < 0.5);
     }
 
     /// 15 m/s at 35° bank, the radius of every turn in these tests.
