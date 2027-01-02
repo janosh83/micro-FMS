@@ -107,8 +107,6 @@ impl Segment {
 }
 
 /// A piece of the path ahead, in the order it will be flown.
-// Read by the predictions, still to come: `expect` warns once that happens, so it gets removed.
-#[expect(dead_code, reason = "the predictions will read it")]
 #[derive(Debug, Clone, Copy)]
 pub struct Piece {
     /// The segment this piece is part of. A line is the whole route leg (or teardrop outbound
@@ -141,14 +139,6 @@ pub struct PathAhead {
     /// Each waypoint the route has not yet moved on past, in order. The one a turn under way is
     /// rounding is no longer among them: the route moved on when the turn started.
     pub waypoints: Vec<WaypointAhead>,
-}
-
-impl PathAhead {
-    /// Meters to the end of the route.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the predictions will use it"))]
-    pub fn total_m(&self) -> f64 {
-        self.pieces.iter().map(|p| p.length_m).sum()
-    }
 }
 
 pub struct Route {
@@ -639,7 +629,9 @@ mod tests {
         assert!((corner.abeam_m - (lengths[0] + lengths[1] / 2.0)).abs() < 1e-9);
         let last = path.waypoints[1];
         assert_eq!(last.index, 2);
-        assert!((last.sequence_m - path.total_m()).abs() < 1e-9);
+        assert!(
+            (last.sequence_m - path.pieces.iter().map(|p| p.length_m).sum::<f64>()).abs() < 1e-9
+        );
         assert_eq!(last.sequence_m, last.abeam_m);
     }
 
@@ -670,13 +662,7 @@ mod tests {
         let outbound = radius * 3f64.sqrt();
         let back = radius * 240f64.to_radians();
         let anticipation = radius * 30f64.to_radians().tan();
-        let expected = [
-            300.0 - anticipation,
-            out,
-            outbound,
-            back,
-            leg_m + outbound,
-        ];
+        let expected = [300.0 - anticipation, out, outbound, back, leg_m + outbound];
         assert_eq!(path.pieces.len(), expected.len());
         for (piece, want) in path.pieces.iter().zip(expected) {
             assert!(
@@ -720,7 +706,7 @@ mod tests {
         r.update(past_end, NORTH_15, Velocity::CALM);
         let path = r.path_ahead(past_end, NORTH_15, Velocity::CALM);
         assert!(path.pieces.is_empty() && path.waypoints.is_empty());
-        assert_eq!(path.total_m(), 0.0);
+        assert_eq!(path.pieces.iter().map(|p| p.length_m).sum::<f64>(), 0.0);
     }
 
     #[test]

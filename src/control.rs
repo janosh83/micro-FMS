@@ -421,8 +421,20 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 self.connection.send(&self.me, &speed)?;
             }
         }
+        // Time to the next waypoint and to the end of the route.
+        let eta = self
+            .fms
+            .predict(nav)
+            .and_then(|p| {
+                let next = p.waypoints.first()?;
+                Some(format!(
+                    " | WP{} in {:3.0} s, end {:4.0} s",
+                    next.index, next.time_s, p.time_s
+                ))
+            })
+            .unwrap_or_default();
         println!(
-            "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m{} | {status}",
+            "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m{}{eta} | {status}",
             if self.guided { "CMD" } else { "   " },
             g.cross_track_m,
             g.remaining_m,

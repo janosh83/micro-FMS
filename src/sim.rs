@@ -181,8 +181,13 @@ const STEPS_PER_TICK: usize = 10;
 
 /// Engages the FMS (the pilot selecting GUIDED) and flies for `duration_s`, in control all the
 /// time. Returns one sample per FMS cycle.
-pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> Vec<Sample> {
+pub fn fly(fms: &mut Fms, plane: Plane, model: &Model, duration_s: f64) -> Vec<Sample> {
     fms.engage(Some(plane.nav()));
+    fly_engaged(fms, plane, model, duration_s)
+}
+
+/// Like `fly`, for an FMS already engaged.
+pub fn fly_engaged(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> Vec<Sample> {
     let ticks = (duration_s / (DT_S * STEPS_PER_TICK as f64)).round() as usize;
     let mut samples = Vec::with_capacity(ticks);
     for tick in 0..ticks {
@@ -475,6 +480,19 @@ mod tests {
     /// The reversal mission flown in SITL (`docs/testing.md`, "Teardrops in SITL"), flown here
     /// the same way, to compare with it: `cargo test sitl_route -- --nocapture`.
     fn fly_sitl_route(wind: Velocity, model: &Model) -> Vec<Corner> {
+        let (plan, start) = sitl_route(wind, model);
+        let (wp1, wp2, wp3, wp4) = (plan[0].point, plan[1].point, plan[2].point, plan[3].point);
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(plan);
+        let samples = fly(&mut fms, start, model, 480.0);
+        [(2, wp1, wp2), (3, wp2, wp3), (4, wp3, wp4)]
+            .into_iter()
+            .map(|(leg, from, to)| measure_corner(&samples, leg, Leg { from, to }))
+            .collect()
+    }
+
+    /// The reversal mission's plan, and the plane where SITL's was when GUIDED was selected.
+    fn sitl_route(wind: Velocity, model: &Model) -> (Vec<Waypoint>, Plane) {
         let home = Point {
             lat: 49.0804986,
             lon: 16.3547408,
@@ -488,9 +506,7 @@ mod tests {
         let wp2 = lnav::destination(home, 120.0, 300.0);
         let wp3 = lnav::destination(wp2, 90.0, 1000.0);
         let wp4 = lnav::destination(wp3, 285.0, 1000.0);
-        let mut fms = Fms::new(Tuning::default());
-        fms.set_plan(vec![at(wp1), at(wp2), at(wp3), at(wp4)]);
-        // Where SITL's plane was when GUIDED was selected, climbing out along the runway.
+        // Climbing out along the runway.
         let start = Plane {
             position: lnav::destination(home, 120.0, 250.0),
             heading_deg: 120.0,
@@ -499,11 +515,7 @@ mod tests {
             airspeed_mps: model.airspeed_mps,
             wind,
         };
-        let samples = fly(&mut fms, start, model, 480.0);
-        [(2, wp1, wp2), (3, wp2, wp3), (4, wp3, wp4)]
-            .into_iter()
-            .map(|(leg, from, to)| measure_corner(&samples, leg, Leg { from, to }))
-            .collect()
+        (vec![at(wp1), at(wp2), at(wp3), at(wp4)], start)
     }
 
     fn print_corners(label: &str, corners: &[Corner]) {
@@ -796,5 +808,90 @@ mod tests {
         assert!((fast - 28.0).abs() < 0.5, "{fast:.1} m/s");
         // Flown: 14.9 m (SITL 18.3 m). Planned for the 16 m/s it had when the turn started, 50 m.
         assert!(turn < 20.0, "{turn:.1} m off in the turn");
+    }
+
+    /// A plan of speed changes: cruise (22 m/s) north, 16 m/s on, then 28 m/s east.
+    fn speed_plan() -> Vec<Waypoint> {
+        let at = |mut w: Waypoint, speed: Option<f64>| {
+            w.speed_mps = speed;
+            w
+        };
+        let wp2 = wp(0.0, 3000.0, 50.0);
+        let wp3 = Waypoint {
+            point: lnav::destination(wp2.point, 90.0, 1500.0),
+            ..wp2
+        };
+        vec![
+            at(wp(0.0, 1500.0, 50.0), None),
+            at(wp2, Some(16.0)),
+            at(wp3, Some(28.0)),
+        ]
+    }
+
+    /// For each waypoint: its number, the seconds to where the route moves on past it as
+    /// predicted on engaging, and as flown (to the 0.5 s of a tick).
+    fn predicted_and_flown(plan: Vec<Waypoint>, start: Plane) -> Vec<(usize, f64, f64)> {
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(plan);
+        fms.engage(Some(start.nav()));
+        let prediction = fms.predict(start.nav()).expect("enroute after engaging");
+        let samples = fly_engaged(&mut fms, start, &Model::default(), 600.0);
+        prediction
+            .waypoints
+            .iter()
+            .map(|w| {
+                // Moved on past waypoint k: on leg k + 1, or in the hold after the last one.
+                let flown = samples
+                    .iter()
+                    .find(|s| s.leg.is_none_or(|(leg, _)| leg > w.index))
+                    .map(|s| s.t_s)
+                    .expect("never got past the waypoint");
+                (w.index, w.sequence_s, flown)
+            })
+            .collect()
+    }
+
+    /// The predictions at engaging against the flights: `cargo test predictions -- --nocapture`.
+    /// Flown: within 3% everywhere. The square's 90° corners each take ~1 s more than planned
+    /// (the plane trails the arc and rolls in late), so it arrives 4 s late of 141 s (-2.8%);
+    /// the reversals in wind arrive 11 s early of 475 s (+2.4%), and slowing down from 22 to
+    /// 16 m/s takes time, so WP2 of the speed changes comes 2.7 s early (+1.9%).
+    #[test]
+    fn predictions_match_the_flights() {
+        let west_8 = Velocity::wind_from(270.0, 8.0);
+        let reversal_wind = Velocity::wind_from(300.0, 8.0);
+        let model = Model::default();
+        let cases = [
+            ("square, calm", square(), plane(Velocity::CALM)),
+            ("square, 8 m/s from the west", square(), plane(west_8)),
+            (
+                "reversals, calm",
+                sitl_route(Velocity::CALM, &model).0,
+                sitl_route(Velocity::CALM, &model).1,
+            ),
+            (
+                "reversals, 8 m/s from 300°",
+                sitl_route(reversal_wind, &model).0,
+                sitl_route(reversal_wind, &model).1,
+            ),
+            ("speed changes", speed_plan(), plane(Velocity::CALM)),
+        ];
+        for (name, plan, start) in cases {
+            let times = predicted_and_flown(plan, start);
+            let text: Vec<String> = times
+                .iter()
+                .map(|(wp, predicted, flown)| {
+                    format!(
+                        "WP{wp} {predicted:.1}/{flown:.1} s ({:+.1}%)",
+                        (predicted - flown) / flown * 100.0
+                    )
+                })
+                .collect();
+            println!("{name}: predicted/flown {}", text.join(", "));
+            for (wp, predicted, flown) in times {
+                let error = (predicted - flown) / flown;
+                assert!(error.abs() < 0.04, "{name}, WP{wp}: {:+.1}%", error * 100.0);
+            }
+        }
     }
 }

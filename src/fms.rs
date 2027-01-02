@@ -10,6 +10,7 @@
 //! Each phase carries its own VNAV, so altitude is commanded alongside the course.
 
 use crate::lnav::{self, Guidance, Orbit, Point, Velocity};
+use crate::predict::{self, Prediction};
 use crate::route::{Route, Tuning, Waypoint};
 use crate::vnav::{self, Vnav};
 
@@ -163,6 +164,26 @@ impl Fms {
             legs,
             entry_turn_deg: entry.map(|arc| arc.sweep_deg),
         }
+    }
+
+    /// How long the rest of the route takes from `nav`, waypoint by waypoint; `None` unless
+    /// flying one. Each leg is flown at the mission's airspeed for it, like `update` commands.
+    /// Where the mission sets none, ArduPlane flies its cruise airspeed (`AIRSPEED_CRUISE`),
+    /// which the FMS does not know yet: the current airspeed stands in for it.
+    pub fn predict(&self, nav: Nav) -> Option<Prediction> {
+        let Phase::Enroute { route, .. } = &self.phase else {
+            return None;
+        };
+        let cruise_mps = (nav.ground - nav.wind).speed_mps();
+        let path = route.path_ahead(nav.position, nav.ground, nav.wind);
+        // The closure borrows `self.plan`; `move` is not needed, as it is used right here.
+        let airspeed_on_leg = |leg: usize| {
+            self.plan
+                .get(leg)
+                .and_then(|wp| wp.speed_mps)
+                .unwrap_or(cruise_mps)
+        };
+        Some(predict::predict(&path, airspeed_on_leg, nav.wind))
     }
 
     /// What to command this cycle, `None` if there is nothing to fly. Moves through the route

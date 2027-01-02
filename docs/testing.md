@@ -309,6 +309,27 @@ log (`src/compare.rs`). Unchanged code:
 At 1x exact. Faster, the differences are all in turns: a tick used the position report before or
 after the original's (10 Hz), about 5°/s × 0.1 s. (`fms-0007` has no commands: not in GUIDED.)
 
+## Predictions
+
+Time to each waypoint, 2027-01-02, `sim.rs` (`predictions_match_the_flights`): predicted on
+engaging, against when the route moved on past the waypoint in the flight (turn start; the
+hold for the last one). Seconds, predicted / flown:
+
+| Flight | WP1 | WP2 | WP3 | WP4 |
+|---|---|---|---|---|
+| Square, calm | 30.2 / 30.5 | 63.9 / 65.5 | 97.6 / 100.5 | 137.5 / 141.5 (-2.8%) |
+| Square, 8 m/s from the west | 26.5 / 27.0 | 51.6 / 53.0 | 87.9 / 90.5 | 148.2 / 151.5 (-2.2%) |
+| Reversals, calm | 48.7 / 49.0 | 146.2 / 146.0 | 243.8 / 241.5 | 344.4 / 341.0 (+1.0%) |
+| Reversals, 8 m/s from 300° | 34.1 / 34.5 | 192.9 / 192.0 | 319.0 / 310.0 | 486.2 / 475.0 (+2.4%) |
+| Speed changes, calm | 68.2 / 68.5 | 148.2 / 145.5 (+1.9%) | 206.3 / 207.0 | |
+
+Within 3% everywhere; the test's limit is 4%. Each 90° corner of the square takes ~1 s more
+than planned: the plane trails the arc and rolls in late. Slowing from 22 to 16 m/s takes ~13 s,
+flown faster than the instant change predicted. Not yet checked in SITL.
+
+Measuring VNAV's distances along the path (round arcs, through teardrops) instead of along the
+legs left every simulator test within its limits.
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

@@ -64,6 +64,17 @@ Turns onto a faster leg are planned for its speed: the plane speeds up in the tu
 VNAV climbs at once to the next waypoint's altitude. It descends on a path at a set sink rate
 (3 m/s), starting at the top of descent. It never commands lower than a minimum altitude (30 m).
 
+Distances ahead, for VNAV and the predictions, are measured along the path as it will be flown:
+round the turn arcs and through teardrops.
+
+### Predictions
+
+While enroute the FMS predicts the time to each waypoint and to the end of the route, from the
+path ahead, each leg's airspeed (the mission's, or the current airspeed where it sets none) and the
+current wind. The console line shows the next waypoint and the end: `WP2 in  45 s, end  310 s`.
+They are advice only and never change a command. In the simulator they come within 3% of the
+flown times (`docs/testing.md`, "Predictions"). More to come: see the roadmap in `CLAUDE.md`.
+
 ### Web CDU
 
 A read-only page served by the FMS, at `http://<pi address>:8080/` (`http://localhost:8080` when
@@ -134,6 +145,7 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/route.rs` | Route through the waypoints: active leg, turn arcs, tuning |
 | `src/lnav.rs` | Lateral navigation math: legs, arcs, orbits, turns, wind |
 | `src/vnav.rs` | Vertical navigation: altitude target, top of descent |
+| `src/predict.rs` | Predictions: time to each waypoint and to the end of the route |
 | `src/mission.rs` | Mission download from ArduPilot and waypoint selection |
 | `src/params.rs` | Startup check of ArduPilot's failsafe settings |
 | `src/guided.rs` | Building the GUIDED `COMMAND_INT` messages |
@@ -152,7 +164,7 @@ The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it
 `cargo test` also flies whole routes with the FMS in the loop (`sim.rs`): a simple plane that
 responds like ArduPlane in GUIDED, calibrated to SITL. It flies a square, corners and reversals,
 the SITL reversal mission, and descents (calm, in wind, into a turn, too steep, below the minimum
-altitude). `cargo test sim -- --nocapture` prints what
+altitude), and checks the predicted times against the flights. `cargo test sim -- --nocapture` prints what
 each simulated flight did (path error, bank, altitudes). It is a model: check in SITL what matters.
 
 `fake.rs` runs the control loop itself the same way, through a fake connection: heartbeats, GPS,

@@ -106,8 +106,8 @@ Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threa
 In progress (branch `predictions`): step 8, predictions, advisory only (never change a command):
 
 1. Path ahead along the real turns and teardrops (`Route::path_ahead`); VNAV's distances use it. Done.
-2. Time to go per waypoint: groundspeed per piece from leg airspeed (or `AIRSPEED_CRUISE`) and
-   wind; checked against flights in `sim.rs`.
+2. Time to go per waypoint (`predict.rs`, `Fms::predict`): within 3% of `sim.rs` flights. Done,
+   except `AIRSPEED_CRUISE`: legs without a mission speed use the current airspeed for now.
 3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed).
 4. Vertical: climb rate (`TECS_CLIMB_MAX`), predicted altitude per waypoint, T/C and T/D markers,
    warning when an altitude is not reached.
