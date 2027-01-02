@@ -1,0 +1,562 @@
+//! The control loop (`Control`) against a fake aircraft, in `cargo test`: what `sim.rs` does for
+//! `Fms`, one level up. Here the MAVLink side is real: modes from heartbeats, positions only after
+//! a 3D fix, commands only in GUIDED, position timeouts, mission and parameter requests.
+//!
+//! `FakeLink` stands in for the connection and keeps what `Control` sends. `Rig` plays both the
+//! aircraft and the FMS's other threads: it sends `Control` the messages the receiving thread
+//! would (positions at 10 Hz, heartbeat, GPS and wind at 1 Hz), answers its requests as the
+//! request thread would, and ticks it at 2 Hz as `run_control` does. The simulated plane
+//! (`sim::Plane`) flies the last course and altitude commands it was sent, while in GUIDED.
+
+use crate::config::Settings;
+use crate::control::{Control, Event, Request};
+use crate::guided::PLANE_MODE_GUIDED;
+use crate::lnav::{self, GRAVITY, Point, Velocity};
+use crate::mission::Plan;
+use crate::params;
+use crate::route::Waypoint;
+use crate::sim::{Model, Plane, Targets};
+use crate::web::Snapshot;
+use mavlink::dialects::ardupilotmega::{
+    COMMAND_ACK_DATA, COMMAND_INT_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType,
+    HEARTBEAT_DATA, MavCmd, MavMessage, MavResult, WIND_DATA,
+};
+use mavlink::error::{MessageReadError, MessageWriteError};
+use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkVersion};
+use std::io;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// ArduPlane's `custom_mode` for RTL, a mode other than GUIDED.
+const PLANE_MODE_RTL: u32 = 11;
+/// The plane moves in steps of this; messages and ticks come on multiples of it.
+const DT_S: f64 = 0.05;
+
+/// A connection that sends nowhere and keeps what was sent. `Control` only sends; receiving is
+/// the receiving thread's, played here by `Rig`.
+#[derive(Default)]
+pub struct FakeLink {
+    /// `send` takes `&self`, so the list needs a lock to be changed through a shared reference
+    /// (like `tlog::Logged`).
+    sent: Mutex<Vec<(MavHeader, MavMessage)>>,
+}
+
+impl FakeLink {
+    /// Takes what was sent since the last call.
+    fn take(&self) -> Vec<(MavHeader, MavMessage)> {
+        std::mem::take(&mut *self.sent.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl MavConnection<MavMessage> for FakeLink {
+    fn recv(&self) -> Result<(MavHeader, MavMessage), MessageReadError> {
+        Err(MessageReadError::Io(io::ErrorKind::Unsupported.into()))
+    }
+
+    fn recv_raw(&self) -> Result<MAVLinkMessageRaw, MessageReadError> {
+        Err(MessageReadError::Io(io::ErrorKind::Unsupported.into()))
+    }
+
+    fn try_recv(&self) -> Result<(MavHeader, MavMessage), MessageReadError> {
+        self.recv()
+    }
+
+    fn send(&self, header: &MavHeader, data: &MavMessage) -> Result<usize, MessageWriteError> {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.push((*header, data.clone()));
+        Ok(0)
+    }
+
+    fn send_raw(&self, _data: &MAVLinkMessageRaw) -> Result<usize, MessageWriteError> {
+        Ok(0)
+    }
+
+    fn set_protocol_version(&mut self, _version: MavlinkVersion) {}
+
+    fn protocol_version(&self) -> MavlinkVersion {
+        MavlinkVersion::V2
+    }
+
+    fn set_allow_recv_any_version(&mut self, _allow: bool) {}
+
+    fn allow_recv_any_version(&self) -> bool {
+        true
+    }
+}
+
+/// One course or altitude command as ArduPlane would read it.
+#[derive(Debug, Clone)]
+struct Sent {
+    t_s: f64,
+    header: MavHeader,
+    command: COMMAND_INT_DATA,
+}
+
+/// The aircraft and the FMS's other threads around one `Control`.
+pub struct Rig {
+    pub plane: Plane,
+    pub model: Model,
+    /// The mode ArduPlane is in, as its heartbeat says.
+    pub guided: bool,
+    pub gps_fix: GpsFixType,
+    /// Whether positions are sent: false to cut them off.
+    pub positions: bool,
+    /// The mission stored in ArduPlane, as a download would bring it.
+    pub mission: Vec<Waypoint>,
+    /// Ask `Control` for these; answered with `mission` and these settings.
+    pub params: params::Params,
+    requests: Receiver<Request>,
+    web: watch::Receiver<Snapshot>,
+    start: Instant,
+    t_s: f64,
+    steps: u64,
+    /// ArduPlane's current targets: set by commands in GUIDED, cleared by any mode change.
+    targets: Option<Targets>,
+    /// Every course and altitude command `Control` sent.
+    sent: Vec<Sent>,
+}
+
+/// The aircraft's header, as ArduPlane (system 1, component 1) sends.
+const AIRCRAFT: MavHeader = MavHeader {
+    system_id: 1,
+    component_id: 1,
+    sequence: 0,
+};
+
+/// A `Control` on `link` and a rig for it: the plane at `plane`, not in GUIDED, GPS fixed.
+/// `Control` borrows `link`, so the link is made by the caller and outlives both.
+pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_, FakeLink>, Rig) {
+    let (requests_tx, requests) = mpsc::channel();
+    let (web_tx, web) = watch::channel(Snapshot::default());
+    let me = MavHeader {
+        system_id: 1,
+        component_id: crate::link::FMS_COMPONENT,
+        sequence: 0,
+    };
+    let control = Control::new(link, me, 1, Settings::default(), requests_tx, web_tx);
+    let rig = Rig {
+        plane,
+        model: Model::default(),
+        guided: false,
+        gps_fix: GpsFixType::GPS_FIX_TYPE_3D_FIX,
+        positions: true,
+        mission,
+        params: safe_params(),
+        requests,
+        web,
+        start: Instant::now(),
+        t_s: 0.0,
+        steps: 0,
+        targets: None,
+        sent: Vec::new(),
+    };
+    (control, rig)
+}
+
+/// Settings with nothing to warn about.
+fn safe_params() -> params::Params {
+    params::Params {
+        failsafe: params::Failsafe {
+            long_action: Some(1),
+            gcs_enable: Some(1),
+            rc_failsafe: Some(1),
+            gcs_sysid: Some(255),
+            gcs_sysid_high: Some(0),
+        },
+        guided: params::Guided {
+            guided_p: params::Lookup::Value(5000.0),
+            sink_max_mps: Some(5.0),
+            roll_limit_deg: Some(45.0),
+        },
+    }
+}
+
+impl Rig {
+    fn now(&self) -> Instant {
+        self.start + Duration::from_secs_f64(self.t_s)
+    }
+
+    fn event(&self, control: &mut Control<FakeLink>, message: MavMessage) {
+        control
+            .handle(Event::Message(AIRCRAFT, message), self.now())
+            .expect("handling a message failed");
+    }
+
+    /// Runs for `seconds`: messages in, requests answered, ticks, commands flown.
+    pub fn run(&mut self, control: &mut Control<FakeLink>, link: &FakeLink, seconds: f64) {
+        let steps = (seconds / DT_S).round() as u64;
+        for _ in 0..steps {
+            self.step(control, link);
+        }
+    }
+
+    fn step(&mut self, control: &mut Control<FakeLink>, link: &FakeLink) {
+        // Every 20 steps is a second, every 2 a tenth.
+        if self.steps.is_multiple_of(20) {
+            self.send_second(control);
+        }
+        if self.positions && self.steps.is_multiple_of(2) {
+            let p = self.position();
+            self.event(control, p);
+        }
+        // The request thread: each request answered before the next tick.
+        while let Ok(request) = self.requests.try_recv() {
+            let event = match request {
+                Request::Mission => Event::Mission(Ok(Plan {
+                    waypoints: self.mission.clone(),
+                    skipped: Vec::new(),
+                    no_altitude: Vec::new(),
+                })),
+                Request::Params => Event::Params(Ok(self.params)),
+            };
+            control.handle(event, self.now()).expect("handling failed");
+        }
+        // The control loop ticks at 2 Hz, between messages.
+        if self.steps % 10 == 5 {
+            control.tick(self.now()).expect("tick failed");
+        }
+        self.receive(link);
+        self.plane.step(self.targets, &self.model, DT_S);
+        self.steps += 1;
+        self.t_s = self.steps as f64 * DT_S;
+    }
+
+    /// Heartbeat, GPS and wind, once a second.
+    fn send_second(&mut self, control: &mut Control<FakeLink>) {
+        let heartbeat = MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            custom_mode: if self.guided {
+                PLANE_MODE_GUIDED
+            } else {
+                PLANE_MODE_RTL
+            },
+            ..Default::default()
+        });
+        self.event(control, heartbeat);
+        let gps = MavMessage::GPS_RAW_INT(GPS_RAW_INT_DATA {
+            fix_type: self.gps_fix,
+            ..Default::default()
+        });
+        self.event(control, gps);
+        let wind = self.plane.wind;
+        let wind = MavMessage::WIND(WIND_DATA {
+            direction: lnav::wrap_360(wind.track_deg() + 180.0) as f32,
+            speed: wind.speed_mps() as f32,
+            ..Default::default()
+        });
+        self.event(control, wind);
+    }
+
+    fn position(&self) -> MavMessage {
+        let ground = self.plane.ground(&self.model);
+        MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
+            lat: (self.plane.position.lat * 1e7).round() as i32,
+            lon: (self.plane.position.lon * 1e7).round() as i32,
+            relative_alt: (self.plane.alt_m * 1000.0).round() as i32,
+            vx: (ground.north_mps * 100.0).round() as i16,
+            vy: (ground.east_mps * 100.0).round() as i16,
+            ..Default::default()
+        })
+    }
+
+    /// ArduPlane reading what `Control` sent: commands count only in GUIDED.
+    fn receive(&mut self, link: &FakeLink) {
+        for (header, message) in link.take() {
+            let MavMessage::COMMAND_INT(command) = message else {
+                continue;
+            };
+            self.sent.push(Sent {
+                t_s: self.t_s,
+                header,
+                // `clone`: the generated message types are not `Copy`, and `command` is read
+                // again below.
+                command: command.clone(),
+            });
+            if !self.guided {
+                continue;
+            }
+            let t = self.targets.get_or_insert(Targets {
+                course_deg: self.plane.ground(&self.model).track_deg(),
+                alt_m: self.plane.alt_m,
+                max_bank_deg: self.model.max_bank_deg,
+            });
+            match command.command {
+                MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING => {
+                    t.course_deg = f64::from(command.param2);
+                    t.max_bank_deg = (f64::from(command.param3) / GRAVITY).atan().to_degrees();
+                }
+                MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE => t.alt_m = f64::from(command.z),
+                _ => {}
+            }
+        }
+    }
+
+    /// The pilot's mode switch. Any mode change clears ArduPlane's guided targets; outside
+    /// GUIDED the model plane flies wings level at its altitude.
+    pub fn set_guided(&mut self, guided: bool) {
+        self.guided = guided;
+        self.targets = None;
+    }
+
+    /// The commands sent from `from_s` on.
+    fn sent_since(&self, from_s: f64) -> impl Iterator<Item = &Sent> {
+        self.sent.iter().filter(move |s| s.t_s >= from_s)
+    }
+
+    /// The event log's texts, as the web CDU shows them.
+    pub fn notes(&self) -> Vec<String> {
+        self.web
+            .borrow()
+            .log
+            .iter()
+            .map(|e| e.text.clone())
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.web.borrow().clone()
+    }
+
+    fn has_note(&self, start: &str) -> bool {
+        self.notes().iter().any(|n| n.starts_with(start))
+    }
+
+    /// Answers the last course command with `result`, as ArduPlane would.
+    pub fn ack(&self, control: &mut Control<FakeLink>, result: MavResult) {
+        let ack = MavMessage::COMMAND_ACK(COMMAND_ACK_DATA {
+            command: MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING,
+            // Without MAVLink 2 extensions these are all its fields.
+            result,
+        });
+        self.event(control, ack);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: Point = Point {
+        lat: 49.0805,
+        lon: 16.3547,
+    };
+
+    fn wp(bearing_deg: f64, dist_m: f64, alt_m: f64) -> Waypoint {
+        Waypoint {
+            point: lnav::destination(HOME, bearing_deg, dist_m),
+            alt_m: Some(alt_m),
+        }
+    }
+
+    /// North 3 km at 50 m.
+    fn straight() -> Vec<Waypoint> {
+        vec![wp(0.0, 1500.0, 50.0), wp(0.0, 3000.0, 50.0)]
+    }
+
+    /// At home, 50 m, flying north in calm air.
+    fn plane() -> Plane {
+        Plane {
+            position: HOME,
+            heading_deg: 0.0,
+            bank_deg: 0.0,
+            alt_m: 50.0,
+            wind: Velocity::CALM,
+        }
+    }
+
+    #[test]
+    fn commands_only_in_guided() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        // The startup requests, as `fly` makes them.
+        control.request_download();
+        control.request_params_check();
+        rig.run(&mut control, &link, 10.0);
+        assert_eq!(rig.sent.len(), 0, "commanded outside GUIDED");
+
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 10.0);
+        let first = rig.sent.first().expect("no command in GUIDED").t_s;
+        // The heartbeat comes on the next whole second, the tick half a second later.
+        assert!(first <= 11.5, "first command at {first} s");
+        assert!(rig.has_note("GUIDED: FMS is steering"), "{:?}", rig.notes());
+        // Each tick sends a course and an altitude, with the aircraft as the target and the
+        // FMS's own component ID.
+        for s in &rig.sent {
+            assert_eq!(s.command.target_system, 1);
+            assert_eq!(s.header.component_id, crate::link::FMS_COMPONENT);
+            assert!(
+                (0.0..360.0).contains(&s.command.param2)
+                    || s.command.command != MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING
+            );
+        }
+        let ticks = rig
+            .sent
+            .iter()
+            .filter(|s| s.command.command == MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING)
+            .count();
+        assert!(
+            (17..=20).contains(&ticks),
+            "{ticks} course commands in 10 s"
+        );
+
+        rig.set_guided(false);
+        rig.run(&mut control, &link, 1.0);
+        let released_at = rig.t_s;
+        rig.run(&mut control, &link, 10.0);
+        assert_eq!(
+            rig.sent_since(released_at).count(),
+            0,
+            "commanded after leaving GUIDED"
+        );
+        assert!(rig.has_note("Not GUIDED: FMS only watches"));
+    }
+
+    #[test]
+    fn guided_fetches_the_mission_and_checks_the_settings() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.params.failsafe.long_action = Some(0);
+        rig.run(&mut control, &link, 2.0);
+        assert!(!rig.has_note("Mission:"), "downloaded before GUIDED");
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 3.0);
+        let notes = rig.notes();
+        assert!(rig.has_note("Mission: 2 route waypoints"), "{notes:?}");
+        assert!(rig.has_note("WARNING: FS_LONG_ACTN = 0"), "{notes:?}");
+        assert!(rig.has_note("Guided commands: present"), "{notes:?}");
+        assert!(rig.has_note("Route started"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_stale_position_stops_the_commands() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 5.0);
+        assert!(!rig.sent.is_empty());
+
+        rig.positions = false;
+        let cut_at = rig.t_s;
+        rig.run(&mut control, &link, 5.0);
+        // The last position is used for up to 2 s.
+        let last = rig.sent.last().unwrap().t_s;
+        assert!(
+            last < cut_at + 2.0,
+            "commanded {:.1} s after the last position",
+            last - cut_at
+        );
+        assert!(rig.has_note("No position for"), "{:?}", rig.notes());
+
+        rig.positions = true;
+        let back_at = rig.t_s;
+        rig.run(&mut control, &link, 2.0);
+        assert!(
+            rig.sent_since(back_at).count() > 0,
+            "no commands once positions came back"
+        );
+        assert!(rig.has_note("Position back"));
+    }
+
+    #[test]
+    fn no_position_is_used_before_a_3d_fix() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.gps_fix = GpsFixType::GPS_FIX_TYPE_2D_FIX;
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 5.0);
+        assert_eq!(rig.sent.len(), 0, "commanded without a 3D fix");
+        assert!(
+            rig.has_note("No position: the route starts"),
+            "{:?}",
+            rig.notes()
+        );
+
+        // Still in GUIDED: the route starts with the first position after the fix.
+        rig.gps_fix = GpsFixType::GPS_FIX_TYPE_3D_FIX;
+        rig.run(&mut control, &link, 3.0);
+        assert!(!rig.sent.is_empty(), "no commands after the fix");
+        assert!(rig.has_note("Route started"), "{:?}", rig.notes());
+    }
+
+    #[test]
+    fn a_refused_command_is_noted() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 3.0);
+        rig.ack(&mut control, MavResult::MAV_RESULT_ACCEPTED);
+        rig.run(&mut control, &link, 1.0);
+        assert!(!rig.has_note("MAV_CMD_GUIDED_CHANGE_HEADING refused"));
+        rig.ack(&mut control, MavResult::MAV_RESULT_UNSUPPORTED);
+        rig.run(&mut control, &link, 1.0);
+        assert!(
+            rig.has_note("MAV_CMD_GUIDED_CHANGE_HEADING refused: MAV_RESULT_UNSUPPORTED"),
+            "{:?}",
+            rig.notes()
+        );
+    }
+
+    #[test]
+    fn a_plan_uploaded_in_flight_is_flown_on_the_next_guided() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 10.0);
+        // The pilot takes over, uploads a plan to the east, and selects GUIDED again.
+        rig.set_guided(false);
+        rig.mission = vec![wp(90.0, 1500.0, 80.0), wp(90.0, 3000.0, 80.0)];
+        rig.run(&mut control, &link, 3.0);
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 40.0);
+        assert!(rig.has_note("Plan changed"), "{:?}", rig.notes());
+        // Heading for the new waypoint, east of where it is, and climbing to its altitude.
+        let track = rig.plane.ground(&rig.model).track_deg();
+        assert!((45.0..135.0).contains(&track), "flying {track:.0}°");
+        assert!(rig.plane.alt_m > 70.0, "at {:.0} m", rig.plane.alt_m);
+    }
+
+    /// The square of `sim.rs`, flown through the control loop: the same path within a few
+    /// meters, though positions come at 10 Hz and ticks run on their own.
+    #[test]
+    fn the_square_is_flown_through_the_control_loop() {
+        let square = vec![
+            wp(0.0, 800.0, 80.0),
+            wp(45.0, 800.0 * 2f64.sqrt(), 100.0),
+            wp(90.0, 800.0, 100.0),
+            wp(0.0, 0.0, 60.0),
+        ];
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), square);
+        rig.set_guided(true);
+        let mut worst_m: f64 = 0.0;
+        let mut hold_at = None;
+        for _ in 0..400 {
+            rig.run(&mut control, &link, 0.5);
+            let s = rig.snapshot();
+            if s.phase.starts_with("ENROUTE")
+                && let Some(l) = s.lateral
+            {
+                worst_m = worst_m.max(l.cross_track_m.abs());
+            }
+            if hold_at.is_none() && s.phase.starts_with("HOLD") {
+                hold_at = Some(rig.t_s);
+            }
+        }
+        println!(
+            "through Control: hold at {hold_at:?} s, worst {worst_m:.1} m, final alt {:.1} m",
+            rig.plane.alt_m
+        );
+        // sim.rs: hold at 141.5 s, 22.1 m.
+        let hold_at = hold_at.expect("never reached the hold");
+        assert!(hold_at < 150.0, "hold at {hold_at} s");
+        assert!(worst_m < 25.0, "{worst_m:.1} m off");
+        assert!(
+            (rig.plane.alt_m - 60.0).abs() < 1.0,
+            "holding at {:.1} m",
+            rig.plane.alt_m
+        );
+        assert!(rig.has_note("Route complete: holding at the last waypoint"));
+    }
+}

@@ -288,6 +288,12 @@ On selecting GUIDED after takeoff: "WARNING: WP1 150 m to WP2 60 m in 400 m need
 at 26 m/s in this wind, more than the 5 m/s limit: it will arrive late". Replays of older flights
 (level or gentle descents): no warning.
 
+Control loop through a fake connection (`fake.rs`), 2027-01-02: the square flown through `Control`,
+positions at 10 Hz and ticks at 2 Hz: hold at 141.5 s, worst 22.4 m (`sim.rs`, driving `Fms`
+directly: 141.5 s, 22.1 m). It found that GUIDED selected before a 3D fix never started the route,
+even once positions came: the FMS waited for the pilot to select GUIDED again. Now the route starts
+with the first usable position.
+
 ## Replay against the original commands
 
 2027-01-02. The replay compares its course and altitude commands with the original FMS's in the

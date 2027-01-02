@@ -24,7 +24,9 @@ plane: keep its expected values in step when SITL or simulator results change.
 - Keep navigation math (`lnav`, `vnav`, `route`, `fms`) free of MAVLink and I/O so it can be unit tested.
   `sim.rs` (test-only) flies routes through `Fms` with a plane model calibrated to SITL; its limits
   have a margin over what it flew when set. Re-calibrate `Model::default()` against SITL or the real
-  plane rather than loosening a limit to make a test pass.
+  plane rather than loosening a limit to make a test pass. `fake.rs` (test-only) runs `Control`
+  itself against a fake connection (`FakeLink`) and a rig playing the aircraft and the other
+  threads, with the same plane: MAVLink-level behaviour (modes, fix, timeouts, requests) goes there.
 - The plan lives in ArduPilot's mission (uploaded by QGroundControl), downloaded on every switch into
   GUIDED. It is *not* loaded from a file. ArduPlane (this version, without MAVLink 2 extensions)
   gives no notice of a new upload, hence the download on entering GUIDED.
@@ -68,6 +70,7 @@ plane: keep its expected values in step when SITL or simulator results change.
 - Fly-by waypoints are never overflown: a waypoint's altitude is due where the turn after it starts.
 - Arcs are planned at 20° bank while ArduPlane may use 30°, leaving bank to correct with.
 - A position older than 2 s is not used: no commands are sent (ArduPlane keeps the last targets).
+  GUIDED selected without a usable position: the route starts with the first one that comes.
 - Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near,
   not exactly, 0,0.
 - `main` prints errors with `Display` (a `main` returning `Result` would print `Debug`).
@@ -102,7 +105,6 @@ Candidates next:
 
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Simulator (`sim.rs`, test-only, drives `Fms` directly): `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe

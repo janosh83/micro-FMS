@@ -73,6 +73,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     phase_name: &'static str,
     /// Set while the position is too old, so the loss and the return are reported once each.
     position_lost: bool,
+    /// GUIDED was selected without a usable position: the route starts when one comes.
+    waiting_for_position: bool,
     /// The latest notable events, oldest first. A `VecDeque` is a ring buffer, like Python's
     /// `collections.deque`: cheap to push at one end and pop at the other.
     log: VecDeque<web::LogEntry>,
@@ -106,6 +108,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             wind: Velocity::CALM,
             nav: None,
             position_lost: false,
+            waiting_for_position: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
             next_seq: 0,
             last_params: None,
@@ -210,6 +213,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 self.guided = now_guided;
                 if !self.guided {
                     self.note("Not GUIDED: FMS only watches");
+                    self.waiting_for_position = false;
                     return;
                 }
                 self.note("GUIDED: FMS is steering");
@@ -312,7 +316,9 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
 
     fn engage(&mut self, now: Instant) {
         // `match` is an expression: each arm gives the message, noted once below.
-        let message = match self.fms.engage(self.fresh_nav(now)) {
+        let engage = self.fms.engage(self.fresh_nav(now));
+        self.waiting_for_position = engage == Engage::NoPosition;
+        let message = match engage {
             Engage::Started {
                 legs,
                 entry_turn_deg,
@@ -327,7 +333,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Engage::Resumed { leg, legs } => format!("Resuming leg {leg}/{legs}"),
             // The download requested with every engage brings the final word.
             Engage::NoWaypoints => "No waypoints yet: checking the mission".to_string(),
-            Engage::NoPosition => "No position: route not started".to_string(),
+            Engage::NoPosition => "No position: the route starts when there is one".to_string(),
         };
         self.note(message);
     }
@@ -343,6 +349,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     /// One control cycle: guidance from the latest position, sent if the FMS is in control,
     /// then a snapshot for the web CDU.
     pub fn tick(&mut self, now: Instant) -> Result<()> {
+        // The pilot selected GUIDED before there was a position (no 3D fix, or a stale one).
+        if self.guided && self.waiting_for_position && self.fresh_nav(now).is_some() {
+            self.engage(now);
+        }
         let output = match self.fresh_nav(now) {
             Some(nav) => {
                 if self.position_lost {

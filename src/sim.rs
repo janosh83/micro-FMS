@@ -59,6 +59,15 @@ impl Default for Model {
     }
 }
 
+/// What ArduPlane has been told to fly: the last course and altitude commands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Targets {
+    pub course_deg: f64,
+    pub alt_m: f64,
+    /// The bank limit sent with the course.
+    pub max_bank_deg: f64,
+}
+
 /// The simulated plane's state.
 #[derive(Debug, Clone, Copy)]
 pub struct Plane {
@@ -92,18 +101,16 @@ impl Plane {
         }
     }
 
-    /// Moves the plane on by `dt_s`, flying `command` (the last one sent, if any).
-    fn step(&mut self, command: Option<Output>, model: &Model, dt_s: f64) {
+    /// Moves the plane on by `dt_s`, flying `targets` (the last ones sent, if any).
+    pub fn step(&mut self, targets: Option<Targets>, model: &Model, dt_s: f64) {
         let ground = self.ground(model);
-        let (bank_cmd, alt_target) = match command {
-            Some(out) => {
+        let (bank_cmd, alt_target) = match targets {
+            Some(t) => {
                 // Course error in radians, -pi..pi, against the track over the ground.
-                let error_deg = lnav::course_change_deg(ground.track_deg(), out.lateral.course_deg);
+                let error_deg = lnav::course_change_deg(ground.track_deg(), t.course_deg);
                 let bank = model.heading_gain / 100.0 * error_deg.to_radians();
-                (
-                    bank.clamp(-model.max_bank_deg, model.max_bank_deg),
-                    out.vertical.alt_m,
-                )
+                let limit = t.max_bank_deg.min(model.max_bank_deg);
+                (bank.clamp(-limit, limit), t.alt_m)
             }
             // Nothing commanded yet: wings level, same altitude.
             None => (0.0, self.alt_m),
@@ -171,8 +178,13 @@ pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> V
             },
             output,
         });
+        let targets = output.map(|o| Targets {
+            course_deg: o.lateral.course_deg,
+            alt_m: o.vertical.alt_m,
+            max_bank_deg: model.max_bank_deg,
+        });
         for _ in 0..STEPS_PER_TICK {
-            plane.step(output, model, DT_S);
+            plane.step(targets, model, DT_S);
         }
     }
     samples

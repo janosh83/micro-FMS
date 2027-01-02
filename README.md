@@ -137,6 +137,7 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/compare.rs` | Comparing a replay's commands with the original flight's |
 | `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
 | `src/sim.rs` | Closed-loop simulator for tests: a simple plane flying the FMS's commands |
+| `src/fake.rs` | The control loop against a fake connection and that plane, for tests |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
 | `tools/failsafe_test.py` | SITL test: the GCS and RC failsafes still work with the FMS steering |
 
@@ -146,6 +147,12 @@ responds like ArduPlane in GUIDED, calibrated to SITL. It flies a square, corner
 the SITL reversal mission, and descents (calm, in wind, into a turn, too steep, below the minimum
 altitude). `cargo test sim -- --nocapture` prints what
 each simulated flight did (path error, bank, altitudes). It is a model: check in SITL what matters.
+
+`fake.rs` runs the control loop itself the same way, through a fake connection: heartbeats, GPS,
+wind and positions go in as the aircraft would send them, and the plane flies the MAVLink commands
+that come out. It checks that commands go out only in GUIDED, stop on leaving it and with a stale
+position, wait for a 3D fix, that GUIDED fetches the mission and checks the settings, that a
+refused command and a new plan are handled, and that the square is flown as in `sim.rs`.
 
 ## Settings
 
