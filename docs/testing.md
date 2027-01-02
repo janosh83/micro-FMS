@@ -260,6 +260,21 @@ Flown in SITL, 2027-01-01 (`fms-0018.tlog`), same mission, 8 m/s from 300°, `te
 The bad corners trail by about half as much as at 25°, and the teardrops are 35-55 m larger. The
 simulator's prediction was within 9 m; it puts the teardrops ~45 m closer to the waypoint than SITL.
 
+Descents (`descents`), 2027-01-02: north from home to a waypoint, then on. No SITL flight log has
+a path descent, so the model's altitude response (3 s lag, 5 m/s sink) is checked only against the
+VNAV notes above: SITL trailed the path by ~10 m, 70 m at the turn start for 60 m.
+
+| Case | Top of descent before the waypoint | Altitude where due | At target (±2 m) after that | Trail |
+|------|-----------------------------------|--------------------|------------------------------|-------|
+| 120 → 60 m, calm | 437 m (formula 440) | 69.3 m | 110 m | 9.7 m |
+| 8 m/s tail | 600 m (600) | 69.7 m | 150 m | 9.7 m |
+| 8 m/s head | 277 m (280) | 69.0 m | 63 m | 9.7 m |
+| then 90° right | 569 m (440 + anticipation) | 68.8 m | 95 m | 9.7 m |
+| 200 → 60 m in 400 m (needs 7.7 m/s) | at once | 107.5 m | 275 m | 85.5 m |
+| 80 → 20 m (min alt 30 m) | 437 m | 33.0 m | 33 m | 9.7 m |
+
+Never below the target. The too-steep case arrives 47 m high, with no warning from the FMS.
+
 ## Replay against the original commands
 
 2027-01-02. The replay compares its course and altitude commands with the original FMS's in the

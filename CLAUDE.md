@@ -87,6 +87,10 @@ results. Add new test results there, not here.
   better could use 25°.
 - The plane trails arcs on the outside: SITL turned at ~80% of the ideal rate, plus roll-in lag.
   Calibrate on the real plane.
+- Descents trail the path by ~10 m (ArduPlane's lag; SITL and simulator agree), so the plane is
+  ~9 m high where a waypoint's altitude is due and gets there 60-150 m later. Leading the path by
+  the lag would fix it, once the real plane's lag is known. A descent steeper than ArduPlane's
+  sink limit (~5 m/s) arrives late, with no warning (47 m high for 140 m in 400 m, simulator).
 
 ## Roadmap
 
@@ -95,8 +99,7 @@ Candidates next:
 
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
-  `Control` through a fake connection.
+- Simulator (`sim.rs`, test-only, drives `Fms` directly): `Control` through a fake connection.
 - Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe

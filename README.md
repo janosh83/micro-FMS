@@ -142,7 +142,9 @@ from QGroundControl or MAVProxy can be replayed too.
 
 The navigation math (`lnav`, `vnav`, `route`, `fms`) has no MAVLink or I/O in it and is unit tested.
 `cargo test` also flies whole routes with the FMS in the loop (`sim.rs`): a simple plane that
-responds like ArduPlane in GUIDED, calibrated to SITL. `cargo test sim -- --nocapture` prints what
+responds like ArduPlane in GUIDED, calibrated to SITL. It flies a square, corners and reversals,
+the SITL reversal mission, and descents (calm, in wind, into a turn, too steep, below the minimum
+altitude). `cargo test sim -- --nocapture` prints what
 each simulated flight did (path error, bank, altitudes). It is a model: check in SITL what matters.
 
 ## Settings

@@ -510,4 +510,193 @@ mod tests {
             }
         }
     }
+
+    /// How a descent to a waypoint was flown.
+    #[derive(Debug)]
+    struct Descent {
+        /// Distance to the waypoint when the first descent command came (the top of descent).
+        top_m: Option<f64>,
+        /// The plane's altitude where the waypoint's altitude is due: where the turn after it
+        /// starts (at the waypoint itself when the route goes straight on).
+        alt_due_m: f64,
+        /// How far past that point the plane got within 2 m of the waypoint's altitude; negative
+        /// if before it.
+        reached_after_m: Option<f64>,
+        /// Largest height above the commanded descent path, while descending.
+        trail_m: f64,
+        lowest_m: f64,
+    }
+
+    /// Flies north from home at `from_m` to a waypoint `leg_m` ahead at `to_m`, then on to one
+    /// 1500 m on, turned by `then_deg` (0 = straight on), at `to_m` too.
+    fn fly_descent(from_m: f64, to_m: f64, leg_m: f64, then_deg: f64, wind: Velocity) -> Descent {
+        let wp1 = wp(0.0, leg_m, to_m);
+        let wp2 = Waypoint {
+            point: lnav::destination(wp1.point, then_deg, 1500.0),
+            alt_m: Some(to_m),
+        };
+        let leg = Leg {
+            from: HOME,
+            to: wp1.point,
+        };
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![wp1, wp2]);
+        let start = Plane {
+            alt_m: from_m,
+            ..plane(wind)
+        };
+        let samples = fly(&mut fms, start, &Model::default(), leg_m / 10.0 + 120.0);
+        // Distance flown along the first leg, and to go: (to go, sample).
+        let to_go = |s: &Sample| leg.guide(s.nav.position, 1.0).remaining_m;
+        let commands = samples
+            .iter()
+            .filter_map(|s| s.output.map(|o| (s, o.vertical)));
+        let top_m = commands
+            .clone()
+            .find(|(_, v)| v.mode == crate::vnav::Mode::Descent)
+            .map(|(s, _)| to_go(s));
+        let trail_m = commands
+            .filter(|(_, v)| v.mode == crate::vnav::Mode::Descent)
+            .map(|(s, v)| s.nav.alt_m - v.alt_m)
+            .fold(0.0, f64::max);
+        // The turn onto leg 2 (waypoint 1 to 2) starts where the altitude is due.
+        let due = samples
+            .iter()
+            .position(|s| s.leg.is_some_and(|(leg, _)| leg >= 2))
+            .expect("never got past waypoint 1");
+        let flown = |s: &Sample| leg.length_m() - to_go(s);
+        let due_at_m = flown(&samples[due]);
+        let target = to_m.max(Tuning::default().min_alt_m);
+        let reached_after_m = samples
+            .iter()
+            .find(|s| s.nav.alt_m < target + 2.0)
+            .map(|s| flown(s) - due_at_m);
+        Descent {
+            top_m,
+            alt_due_m: samples[due].nav.alt_m,
+            reached_after_m,
+            trail_m,
+            lowest_m: samples.iter().map(|s| s.nav.alt_m).fold(f64::MAX, f64::min),
+        }
+    }
+
+    /// The limits: as flown when set, plus a margin. The top of descent is where the formula
+    /// puts it, `groundspeed × height to lose / 3 m/s` (plus the turn's anticipation before a
+    /// turn). The plane trails the path by ~10 m (the model's 3 s altitude lag at 3 m/s; SITL
+    /// showed the same), so it is ~9 m high where the altitude is due and gets there 60-150 m
+    /// later. A descent steeper than the sink limit (5 m/s) arrives late, without a warning.
+    #[test]
+    fn descents() {
+        let calm = Velocity::CALM;
+        // Flying north: wind from the south is a tailwind.
+        let tail = Velocity::wind_from(180.0, 8.0);
+        let head = Velocity::wind_from(0.0, 8.0);
+        // (name, from, to, leg, turn after, wind, top of descent range, highest at the due
+        // point, reached within this far after it, lowest)
+        let cases = [
+            (
+                "120 -> 60 m, calm",
+                120.0,
+                60.0,
+                3000.0,
+                0.0,
+                calm,
+                (420.0, 460.0),
+                72.0,
+                150.0,
+                59.0,
+            ),
+            (
+                "120 -> 60 m, 8 m/s tail",
+                120.0,
+                60.0,
+                3000.0,
+                0.0,
+                tail,
+                (580.0, 620.0),
+                72.0,
+                190.0,
+                59.0,
+            ),
+            (
+                "120 -> 60 m, 8 m/s head",
+                120.0,
+                60.0,
+                3000.0,
+                0.0,
+                head,
+                (260.0, 300.0),
+                72.0,
+                100.0,
+                59.0,
+            ),
+            (
+                "120 -> 60 m, then 90° right",
+                120.0,
+                60.0,
+                3000.0,
+                90.0,
+                calm,
+                (540.0, 600.0),
+                72.0,
+                130.0,
+                59.0,
+            ),
+            // 140 m in 18 s needs 7.7 m/s: the path starts at once, the plane falls behind.
+            (
+                "200 -> 60 m in 400 m, too steep",
+                200.0,
+                60.0,
+                400.0,
+                0.0,
+                calm,
+                (395.0, 401.0),
+                115.0,
+                320.0,
+                59.0,
+            ),
+            // Clamped to min_alt_m (30 m).
+            (
+                "80 -> 20 m, below min alt 30 m",
+                80.0,
+                20.0,
+                3000.0,
+                0.0,
+                calm,
+                (420.0, 460.0),
+                36.0,
+                60.0,
+                29.5,
+            ),
+        ];
+        for (name, from_m, to_m, leg_m, then_deg, wind, top, max_due_m, max_after_m, min_m) in cases
+        {
+            let d = fly_descent(from_m, to_m, leg_m, then_deg, wind);
+            println!(
+                "{name:<32} | top of descent {:>5} m before | at due point {:5.1} m | within 2 m {:>6} m after | trail {:4.1} m | lowest {:5.1} m",
+                d.top_m.map_or("-".into(), |m| format!("{m:.0}")),
+                d.alt_due_m,
+                d.reached_after_m
+                    .map_or("never".into(), |m| format!("{m:.0}")),
+                d.trail_m,
+                d.lowest_m
+            );
+            let top_m = d.top_m.expect("never descended");
+            assert!(
+                (top.0..=top.1).contains(&top_m),
+                "{name}: top of descent {top_m:.0} m before"
+            );
+            assert!(
+                d.alt_due_m < max_due_m,
+                "{name}: {:.1} m where due",
+                d.alt_due_m
+            );
+            let after_m = d.reached_after_m.expect("never reached the altitude");
+            assert!(
+                after_m < max_after_m,
+                "{name}: reached {after_m:.0} m after"
+            );
+            assert!(d.lowest_m > min_m, "{name}: down to {:.1} m", d.lowest_m);
+        }
+    }
 }
