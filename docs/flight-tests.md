@@ -21,7 +21,7 @@ SITL on the Mac, the real Pi connected to it through an SSH tunnel (done once, `
 |-------|----------|--------|
 | `./deploy.sh` builds and runs on the Pi | FMS starts, finds the aircraft | |
 | A route flown in SITL from the Pi | Same as on the Mac | |
-| CDU reached from a phone on the Pi's network | Map, modes and log update twice a second | |
+| CDU reached from a phone on the Pi's network | Map, modes and log update twice a second; the flight plan table and the BATTERY section fit the screen | |
 
 ## 2. On the ground: the real board
 

@@ -65,6 +65,13 @@ Flight plan table, 2027-01-02: `fms-0035.tlog` replayed at 10x, `/api/state` on 
 ahead at 806 m / 35 s, 1.7 km / 77 s, 2.9 km / 128 s; the page's table code, run in Node on that
 snapshot, dimmed WP1-3, marked WP4 next and ended with END 2.9 km 2:08. Not yet seen in a browser.
 
+Battery on the CDU, live SITL (3300 mAh), `/api/state` and the page's code in Node: on leg 4,
+BATT 2794 / 2662 / 2497 mAh at WP4-6 and END 2497; BATTERY: 420 mAh of 3300, 11.5 A, 2463 mAh
+at home (reserve 825), hold 8:32. In the hold: 885 mAh used, 2389 mAh at home, hold 8:14 left.
+Set short by hand: END, "at home" and "short" in amber; "10.0 A (setting)" before measuring.
+A replay showed no "at home": its second mission download (on GUIDED) is not answered, and the
+first was made before ArduPilot had a fix, with home at 0,0.
+
 ## Flight log and replay
 
 2026-12-31: a 45 s run logged 1,736 messages (both directions, about 6 MB an hour), read back by

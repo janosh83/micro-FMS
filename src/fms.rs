@@ -136,6 +136,10 @@ impl Fms {
         self.energy = energy;
     }
 
+    pub fn energy(&self) -> Option<Energy> {
+        self.energy
+    }
+
     /// ArduPilot's home position, from the mission.
     pub fn set_home(&mut self, home: Option<Point>) {
         self.home = home;

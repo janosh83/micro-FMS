@@ -89,9 +89,15 @@
   </section>
   <section><h2>FLIGHT PLAN</h2>
     <table id="fpl">
-      <thead><tr><th>WP</th><th>ALT</th><th>SPD</th><th>DIST</th><th>ETE</th><th>ETA</th></tr></thead>
-      <tbody id="plan"><tr><td colspan="6">—</td></tr></tbody>
+      <thead><tr><th>WP</th><th>ALT</th><th>SPD</th><th>DIST</th><th>ETE</th><th>ETA</th><th id="batth">BATT</th></tr></thead>
+      <tbody id="plan"><tr><td colspan="7">—</td></tr></tbody>
     </table>
+  </section>
+  <section><h2>BATTERY</h2>
+    <div class="row"><span>Used</span><span class="v" id="bused">—</span></div>
+    <div class="row"><span>Current</span><span class="v" id="bcur">—</span></div>
+    <div class="row"><span>At home after the route</span><span class="v" id="bhome">—</span></div>
+    <div class="row"><span>Hold</span><span class="v" id="bhold">—</span></div>
   </section>
   <section><h2>EVENTS</h2><div id="log">—</div></section>
 </div>
@@ -166,6 +172,7 @@ function updatePanel(s) {
   age.style.color = a && a.age_s > 2 ? "var(--red)" : "";
 
   $("plan").innerHTML = planRows(s);
+  showBattery(s.battery);
 
   $("log").innerHTML = s.log.length === 0 ? "—" : s.log.slice().reverse().map((e) =>
     `<div><span class="t">${new Date(e.unix_ms).toLocaleTimeString()}</span>` +
@@ -192,9 +199,28 @@ const eta = (s) => new Date(Date.now() + s * 1000).toLocaleTimeString([], { hour
 // The flight plan: every waypoint with its altitude and speed; with a prediction (enroute), the
 // distance and time to the ones ahead. Those not ahead are passed (or being turned past); the
 // first ahead is the next one.
+// mAh left at a point where `used` mAh are used; used, if the capacity is not known.
+function batt(b, used) {
+  if (!b || used === null || used === undefined) return "";
+  return (b.capacity_mah === null ? used : b.capacity_mah - used).toFixed(0);
+}
+
+function showBattery(b) {
+  $("batth").textContent = b && b.capacity_mah === null ? "USED" : "BATT";
+  $("bused").textContent = b ? b.used_mah.toFixed(0) + " mAh" +
+    (b.capacity_mah === null ? "" : " of " + b.capacity_mah.toFixed(0)) : "—";
+  $("bcur").textContent = b ? b.current_a.toFixed(1) + " A" + (b.current_measured ? "" : " (setting)") : "—";
+  const short = b && b.short ? "var(--amber)" : "";
+  $("bhome").textContent = b && b.at_home_mah !== null ?
+    b.at_home_mah.toFixed(0) + " mAh, reserve " + b.reserve_mah.toFixed(0) : "—";
+  $("bhome").style.color = short;
+  $("bhold").textContent = b && b.hold_s !== null ? (b.short ? "short" : ete(b.hold_s)) : "—";
+  $("bhold").style.color = short;
+}
+
 function planRows(s) {
-  if (s.plan.length === 0) return `<tr><td colspan="6">no waypoints</td></tr>`;
-  const p = s.prediction;
+  if (s.plan.length === 0) return `<tr><td colspan="7">no waypoints</td></tr>`;
+  const p = s.prediction, b = s.battery;
   const ahead = new Map(p ? p.waypoints.map((w) => [w.wp, w]) : []);
   const next = p && p.waypoints.length > 0 ? p.waypoints[0].wp : null;
   const rows = s.plan.map((fix, i) => {
@@ -206,12 +232,15 @@ function planRows(s) {
     return `<tr class="${cls}"><td>WP${n}</td>` +
       `<td${w && w.alt_miss ? ' class="miss"' : ""}>${alt}</td>` +
       `<td>${fix.speed_mps === null ? "—" : fix.speed_mps.toFixed(0)}</td>` +
-      (w ? `<td>${dist(w.distance_m)}</td><td>${ete(w.time_s)}</td><td>${eta(w.time_s)}</td>`
-         : `<td></td><td></td><td></td>`) + `</tr>`;
+      (w ? `<td>${dist(w.distance_m)}</td><td>${ete(w.time_s)}</td><td>${eta(w.time_s)}</td>` +
+           `<td>${batt(s.battery, w.used_mah)}</td>`
+         : `<td></td><td></td><td></td><td></td>`) + `</tr>`;
   });
   if (p) {
     rows.push(`<tr class="total"><td>END</td><td></td><td></td><td>${dist(p.distance_m)}</td>` +
-      `<td>${ete(p.time_s)}</td><td>${eta(p.time_s)}</td></tr>`);
+      `<td>${ete(p.time_s)}</td><td>${eta(p.time_s)}</td>` +
+      `<td${b && b.short ? ' class="miss"' : ""}>` +
+      `${b && b.left_at_end_mah !== null ? b.left_at_end_mah.toFixed(0) : ""}</td></tr>`);
   }
   return rows.join("");
 }

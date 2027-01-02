@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub hold: Option<Circle>,
     /// Distance and time to go, while enroute with a position.
     pub prediction: Option<PredictionView>,
+    /// The battery, enroute and in the hold; `None` until `BATTERY_STATUS` says.
+    pub battery: Option<BatteryView>,
     /// The latest notable events, oldest first.
     pub log: Vec<LogEntry>,
 }
@@ -129,6 +131,26 @@ pub struct WaypointEta {
     pub alt_m: Option<f64>,
     /// Missed by more than the margin the FMS warns at (`fms::ALTITUDE_MISS_M`).
     pub alt_miss: bool,
+    /// Charge used by then, mAh.
+    pub used_mah: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct BatteryView {
+    pub used_mah: f64,
+    pub capacity_mah: Option<f64>,
+    /// The current the predictions use, and whether it is measured or still the setting.
+    pub current_a: f64,
+    pub current_measured: bool,
+    /// Charge left at the end of the route, if enroute and the capacity is known.
+    pub left_at_end_mah: Option<f64>,
+    /// After the route and the way home (`predict::Reserve`), if home and the capacity are
+    /// known.
+    pub at_home_mah: Option<f64>,
+    pub reserve_mah: Option<f64>,
+    /// How long the hold may last (in the hold: how much longer); negative when short.
+    pub hold_s: Option<f64>,
+    pub short: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -242,6 +264,7 @@ impl PredictionView {
                     time_s: w.time_s,
                     alt_m: w.alt_m,
                     alt_miss: missed.contains(&w.index),
+                    used_mah: w.used_mah,
                 })
                 .collect(),
             distance_m: p.distance_m,
@@ -322,7 +345,24 @@ impl Snapshot {
         };
         // `and_then` chains two steps that may each give `None`: no position, or nothing to
         // predict (not enroute).
-        let prediction = nav.and_then(|n| fms.predict(n)).map(|p| {
+        let predicted = nav.and_then(|n| fms.predict(n));
+        // From the prediction enroute; in the hold there is none, `Fms::reserve` works from now.
+        let reserve = match &predicted {
+            Some(p) => p.reserve(),
+            None => nav.and_then(|n| fms.reserve(n)),
+        };
+        let battery = fms.energy().map(|e| BatteryView {
+            used_mah: e.used_mah,
+            capacity_mah: e.capacity_mah,
+            current_a: e.current_a,
+            current_measured: e.measured,
+            left_at_end_mah: predicted.as_ref().and_then(|p| p.left_mah()),
+            at_home_mah: reserve.map(|r| r.at_home_mah),
+            reserve_mah: reserve.map(|r| r.reserve_mah),
+            hold_s: reserve.map(|r| r.hold_s),
+            short: reserve.is_some_and(|r| r.is_short()),
+        });
+        let prediction = predicted.map(|p| {
             let missed: Vec<usize> = fms.misses_in(&p).iter().map(|m| m.wp).collect();
             PredictionView::new(&p, &missed)
         });
@@ -333,6 +373,7 @@ impl Snapshot {
             route,
             hold,
             prediction,
+            battery,
             ..Snapshot::default()
         }
     }
@@ -407,6 +448,7 @@ fn snapshot_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::predict::Energy;
     use crate::route::{Tuning, Waypoint};
 
     #[test]
@@ -498,6 +540,64 @@ mod tests {
             "{:?}",
             p.vertical[1]
         );
+    }
+
+    #[test]
+    fn snapshot_shows_the_battery() {
+        let mut fms = Fms::new(Tuning::default());
+        let wp = |lat| Waypoint {
+            point: Point { lat, lon: 16.0 },
+            alt_m: Some(100.0),
+            speed_mps: None,
+        };
+        // 2 × 2224 m north at 20 m/s (the current airspeed: no cruise known).
+        fms.set_plan(vec![wp(49.02), wp(49.04)]);
+        let start = Point {
+            lat: 49.0,
+            lon: 16.0,
+        };
+        let nav = crate::fms::Nav {
+            position: start,
+            ground: Velocity::towards(0.0, 20.0),
+            wind: Velocity::CALM,
+            alt_m: 100.0,
+        };
+        let snapshot = |fms: &Fms| Snapshot::of_fms(fms, "ENROUTE".to_string(), Some(nav));
+        fms.engage(Some(nav));
+        assert_eq!(snapshot(&fms).battery, None, "none before BATTERY_STATUS");
+        fms.set_energy(Some(Energy {
+            used_mah: 200.0,
+            current_a: 10.0,
+            measured: false,
+            capacity_mah: Some(3000.0),
+            reserve: 0.25,
+        }));
+        fms.set_home(Some(start));
+        let s = snapshot(&fms);
+        let b = s.battery.unwrap();
+        // 4448 m at 20 m/s is 222 s: 618 mAh at 10 A; the way home as long again.
+        assert!(
+            (b.left_at_end_mah.unwrap() - (3000.0 - 200.0 - 618.0)).abs() < 3.0,
+            "{b:?}"
+        );
+        assert!((b.at_home_mah.unwrap() - (3000.0 - 200.0 - 2.0 * 618.0)).abs() < 5.0);
+        assert_eq!(b.reserve_mah, Some(750.0));
+        assert!(!b.short && b.hold_s.unwrap() > 0.0 && !b.current_measured);
+        let used: Vec<f64> = s
+            .prediction
+            .unwrap()
+            .waypoints
+            .iter()
+            .map(|w| w.used_mah.unwrap())
+            .collect();
+        assert!(used[0] > 200.0 && used[1] > used[0], "{used:?}");
+        // A smaller pack is short.
+        fms.set_energy(Some(Energy {
+            capacity_mah: Some(1500.0),
+            ..fms.energy().unwrap()
+        }));
+        let b = snapshot(&fms).battery.unwrap();
+        assert!(b.short && b.hold_s.unwrap() < 0.0, "{b:?}");
     }
 
     #[test]

@@ -101,6 +101,11 @@ impl CruiseCurrent {
     pub fn current_a(&self) -> f64 {
         self.current_a
     }
+
+    /// Whether it is measured yet, or still the setting.
+    pub fn measured(&self) -> bool {
+        self.samples > 0
+    }
 }
 
 /// The battery as the prediction starts from it.
@@ -110,6 +115,8 @@ pub struct Energy {
     pub used_mah: f64,
     /// Current flying on, A (`CruiseCurrent`).
     pub current_a: f64,
+    /// Whether that is measured yet, or still the setting.
+    pub measured: bool,
     /// The battery's capacity (`BATT_CAPACITY`), if known.
     pub capacity_mah: Option<f64>,
     /// Share of the capacity to keep, 0-1 (`BatterySettings::reserve_percent`).
@@ -809,8 +816,9 @@ mod tests {
     #[test]
     fn the_cruise_current_starts_at_the_setting_then_follows_the_samples() {
         let mut c = CruiseCurrent::new(BatterySettings::default());
-        assert_eq!(c.current_a(), 10.0);
+        assert_eq!((c.current_a(), c.measured()), (10.0, false));
         assert!(!c.add(14.0));
+        assert!(c.measured());
         assert_eq!(c.current_a(), 14.0);
         c.add(12.0);
         assert_eq!(c.current_a(), 13.0);
@@ -832,6 +840,7 @@ mod tests {
         .with_energy(Energy {
             used_mah: 500.0,
             current_a: 10.0,
+            measured: true,
             capacity_mah: Some(5000.0),
             reserve: 0.25,
         });
@@ -872,6 +881,7 @@ mod tests {
         .with_energy(Energy {
             used_mah: 500.0,
             current_a: 10.0,
+            measured: true,
             capacity_mah: Some(5000.0),
             reserve: 0.25,
         })

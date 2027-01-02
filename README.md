@@ -143,7 +143,12 @@ the waypoint, halfway round its turn), time to go (ETE) and clock time of arriva
 phone's or computer's clock), and a total to the end of the route. Passed waypoints are dimmed,
 the next one is magenta. Where the predicted altitude misses the plan's by more than 15 m (the
 same as the `WARNING:`), the ALT cell turns amber as planned→predicted, e.g. `60→83`. The map
-marks the tops of climb and descent ahead (T/C, T/D, amber) with the altitude there. The times are rough for the first half minute or so after takeoff, while
+marks the tops of climb and descent ahead (T/C, T/D, amber) with the altitude there. BATT is
+the charge predicted left at each waypoint and at the end (USED, the charge used, if
+`BATT_CAPACITY` is not known). The BATTERY section below shows the charge used, the current
+predicted with ("(setting)" until measured), what is left at home after the route and the way
+back against the reserve, and how long the hold may last (in the hold: how much longer); the
+last two turn amber when short. The times are rough for the first half minute or so after takeoff, while
 ArduPilot's wind estimate settles (see "Predictions").
 
 It listens on every network by default. It accepts no input.

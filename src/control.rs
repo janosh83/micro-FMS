@@ -352,6 +352,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 let energy = (b.current_consumed >= 0).then(|| Energy {
                     used_mah: f64::from(b.current_consumed),
                     current_a: self.cruise_current.current_a(),
+                    measured: self.cruise_current.measured(),
                     capacity_mah: self.capacity_mah,
                     reserve: self.reserve,
                 });
