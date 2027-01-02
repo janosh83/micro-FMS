@@ -374,6 +374,12 @@ square (calm and 8 m/s of wind), the reversals and a descent too steep for the s
 60 m in 300 m, needing 6.6 m/s: 82.5 m predicted and flown). The prediction flies the simulator's
 own altitude model, so this checks flying VNAV ahead, not the model. Not yet checked in SITL.
 
+The warning for missed altitudes (`Fms::altitude_misses`, on engaging in the air) replaces the
+one for steep descents (`vnav::steep_descents`, on downloading). Its cases carried over: 140 m
+down in 400 m is a miss (predicted 100+ m where 60 m is due), 140 m down in 1000 m and 90 m up in
+1000 m are not, 100 m down in 400 m is 11 m high calm and 34 m with 8 m/s behind (a miss), and a
+waypoint below the minimum altitude counts as it. New: 150 m up in 500 m is a miss (low).
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

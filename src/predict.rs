@@ -15,8 +15,11 @@ use crate::lnav::{self, Velocity};
 use crate::route::{PathAhead, Segment, Tuning};
 use crate::vnav::{Mode, Vnav};
 
-/// The altitude is flown ahead in steps of this.
+/// The altitude is flown ahead in steps of this, or longer ones for a very long prediction, so
+/// there are never more than `MAX_VERTICAL_STEPS` (2 hours at 0.5 s; a slow groundspeed against
+/// a strong wind could make a short route take that long).
 const VERTICAL_STEP_S: f64 = 0.5;
+const MAX_VERTICAL_STEPS: f64 = 15_000.0;
 
 /// Time constant of the altitude approaching its target, before the rate limits: the
 /// simulator's (`sim::Model::alt_time_s`), fitted to SITL, where descents trail the path by
@@ -198,6 +201,7 @@ fn fly_vertical(
         tuning,
     } = start;
     let total_s = profile.last().1;
+    let step_s = VERTICAL_STEP_S.max(total_s / MAX_VERTICAL_STEPS);
     let mut due_alt = Vec::with_capacity(path.waypoints.len());
     let mut points = Vec::new();
     let mut previous: Option<Mode> = None;
@@ -236,7 +240,7 @@ fn fly_vertical(
         previous = Some(target.mode);
         let rate = ((target.alt_m - alt_m) / ALT_TIME_S)
             .clamp(-tuning.sink_limit_mps, tuning.climb_limit_mps);
-        let dt = VERTICAL_STEP_S.min(total_s - t);
+        let dt = step_s.min(total_s - t);
         alt_m += rate * dt;
         t += dt;
     }
@@ -536,6 +540,15 @@ mod tests {
         let due = p.waypoints[1].alt_m.unwrap();
         assert!((due - 49.0).abs() < 2.0, "{due} m at WP2");
         assert!((p.waypoints[2].alt_m.unwrap() - 40.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_very_long_prediction_takes_longer_steps() {
+        // 200 km at 20 m/s: 10 000 s, more than 15 000 steps of 0.5 s.
+        let p = fly_straight(&[(100_000.0, 150.0), (100_000.0, 60.0)], 50.0);
+        assert!((p.time_s - 10_000.0).abs() < 1.0);
+        assert!((p.waypoints[0].alt_m.unwrap() - 150.0).abs() < 1.0);
+        assert!((p.waypoints[1].alt_m.unwrap() - 60.0).abs() < 12.0);
     }
 
     #[test]

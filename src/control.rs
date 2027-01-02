@@ -13,7 +13,6 @@ use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
 use crate::predict::AirspeedRatio;
-use crate::vnav;
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -309,7 +308,6 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         for line in describe_plan(&plan) {
             self.note(line);
         }
-        self.check_descents(&plan.waypoints);
         // Once the settings are known. A pattern can look inside nested types at once: here a
         // `Result` inside an `Option`. `airspeed` is copied out, as `self` is changed below.
         if let Some(Ok(p)) = &self.last_params {
@@ -335,34 +333,33 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
-    /// Warns about descents steeper than the aircraft can sink, for the airspeed and wind now.
-    /// Before flying the airspeed is unknown, so they are checked on the next download in the air
-    /// (every switch into GUIDED).
-    fn check_descents(&mut self, waypoints: &[crate::route::Waypoint]) {
-        let flying = self
-            .nav
-            .map(|(nav, _)| (nav.ground - self.wind).speed_mps());
-        let Some(airspeed_mps) = flying.filter(|&a| a >= MIN_FLYING_AIRSPEED_MPS) else {
-            let descends = waypoints
+    /// Warns about waypoint altitudes the aircraft is predicted to miss: climbs and descents
+    /// steeper than its limits, at the airspeeds and in the wind now. On the ground the airspeed
+    /// is unknown, so they are checked on the next engage in the air (every switch into GUIDED).
+    fn check_altitudes(&mut self, nav: Option<Nav>) {
+        let flying = nav.filter(|n| (n.ground - self.wind).speed_mps() >= MIN_FLYING_AIRSPEED_MPS);
+        let Some(nav) = flying else {
+            let plan = self.fms.plan();
+            let changes = plan
                 .windows(2)
-                .any(|w| matches!((w[0].alt_m, w[1].alt_m), (Some(a), Some(b)) if b < a));
-            if descends {
-                self.note("Descents not checked against the sink limit: not flying yet");
+                .any(|w| matches!((w[0].alt_m, w[1].alt_m), (Some(a), Some(b)) if a != b));
+            if changes {
+                self.note(
+                    "Altitudes not checked against the climb and sink limits: not flying yet",
+                );
             }
             return;
         };
-        let tuning = *self.fms.tuning();
-        for d in vnav::steep_descents(waypoints, airspeed_mps, self.wind, &tuning) {
+        for miss in self.fms.altitude_misses(nav) {
+            let (by_m, how, limit) = if miss.predicted_m > miss.due_m {
+                (miss.predicted_m - miss.due_m, "high", "sink")
+            } else {
+                (miss.due_m - miss.predicted_m, "low", "climb")
+            };
             self.note(format!(
-                "WARNING: WP{} {:.0} m to WP{} {:.0} m in {:.0} m needs {:.1} m/s of sink at \
-                 {airspeed_mps:.0} m/s in this wind, more than the {} m/s limit: it will arrive late",
-                d.from_wp + 1,
-                d.from_alt_m,
-                d.to_wp + 1,
-                d.to_alt_m,
-                d.distance_m,
-                d.needed_mps,
-                tuning.sink_limit_mps
+                "WARNING: WP{} predicted at {:.0} m where {:.0} m is due, {by_m:.0} m {how}: \
+                 steeper than the {limit} limit at this airspeed and wind",
+                miss.wp, miss.predicted_m, miss.due_m
             ));
         }
     }
@@ -389,6 +386,9 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Engage::NoPosition => "No position: the route starts when there is one".to_string(),
         };
         self.note(message);
+        if matches!(engage, Engage::Started { .. } | Engage::Resumed { .. }) {
+            self.check_altitudes(self.fresh_nav(now));
+        }
     }
 
     /// The last position, if it is recent enough to steer by.

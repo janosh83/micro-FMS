@@ -472,7 +472,7 @@ mod tests {
             rig.notes()
         );
         assert_eq!(warnings(&rig), 1, "{:?}", rig.notes());
-        // Each download in GUIDED checks it again, like the descents.
+        // Each download in GUIDED checks it again.
         rig.set_guided(true);
         rig.run(&mut control, &link, 3.0);
         assert_eq!(warnings(&rig), 2, "{:?}", rig.notes());
@@ -526,6 +526,44 @@ mod tests {
             "{} s, expected {to_go_s} s",
             p.time_s
         );
+    }
+
+    #[test]
+    fn altitudes_the_plane_cannot_make_are_warned_about_on_engaging() {
+        // Up from 50 m to 200 m in 1000 m, then down to 60 m in 300 m: too steep for the
+        // 5 m/s sink limit at 22 m/s.
+        let mission = vec![wp(0.0, 1000.0, 200.0), wp(0.0, 1300.0, 60.0)];
+        // Each case in a block of its own: a variable named `rig` would hide the function
+        // `rig` for the rest of the block, so the second call would find the variable.
+        {
+            let link = FakeLink::default();
+            let (mut control, mut rig) = rig(&link, plane(), mission.clone());
+            rig.set_guided(true);
+            rig.run(&mut control, &link, 3.0);
+            assert!(
+                rig.has_note("WARNING: WP2 predicted at"),
+                "{:?}",
+                rig.notes()
+            );
+            assert!(
+                !rig.has_note("WARNING: WP1"),
+                "the climb is fine: {:?}",
+                rig.notes()
+            );
+        }
+        {
+            // On the ground (or below 10 m/s) the airspeed is unknown: only said so. Rolling at
+            // 5 m/s, as the simulated plane cannot stand still: its turn rate divides by the
+            // airspeed.
+            let link = FakeLink::default();
+            let mut rolling = plane();
+            rolling.airspeed_mps = 5.0;
+            let (mut control, mut rig) = rig(&link, rolling, mission);
+            rig.set_guided(true);
+            rig.run(&mut control, &link, 3.0);
+            assert!(rig.has_note("Altitudes not checked"), "{:?}", rig.notes());
+            assert!(!rig.has_note("WARNING: WP"), "{:?}", rig.notes());
+        }
     }
 
     #[test]

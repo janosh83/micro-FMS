@@ -197,9 +197,13 @@ The FMS reads the file at startup, so restart it after a change.
 
 Set `heading_gain` to the aircraft's `GUIDED_P` parameter, `sink_limit_mps` to its
 `TECS_SINK_MAX` and `climb_limit_mps` to its `TECS_CLMB_MAX` (which should be what the plane can
-climb). A plan downloaded in the air gets a `WARNING:` for each descent between waypoints
-that would need more sink than that at the current airspeed and wind: it would arrive late. Move
-the waypoints apart or change their altitudes in QGroundControl. `teardrop_bank_deg` trades a teardrop's
+climb). When a route starts or resumes in the air, the FMS predicts the altitudes (see
+"Predictions") and gives a `WARNING:` for each waypoint it would miss by more than 15 m, high
+after a descent or low after a climb steeper than those limits at the current airspeed and wind:
+`WARNING: WP2 predicted at 83 m where 60 m is due, 23 m high: steeper than the sink limit at this
+airspeed and wind`. Move the waypoints apart or change their altitudes in QGroundControl. (Every
+descent arrives ~9 m high, ArduPlane's lag: hence the 15 m.) On the ground the airspeed is
+unknown, so it only says the altitudes were not checked. `teardrop_bank_deg` trades a teardrop's
 size in wind against how well the plane can hold it: recheck it once the real plane's turn rate is
 known.
 

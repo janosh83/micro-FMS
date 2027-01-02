@@ -100,8 +100,10 @@ plane: keep its expected values in step when SITL or simulator results change.
   ~9 m high where a waypoint's altitude is due and gets there 60-150 m later. Leading the path by
   the lag would fix it, once the real plane's lag is known. A descent steeper than ArduPlane's
   sink limit (`sink_limit_mps`, `TECS_SINK_MAX`) arrives late (47 m high for 140 m in 400 m,
-  simulator). The FMS warns when it downloads such a plan in the air (`vnav::steep_descents`);
-  on the ground the airspeed is unknown, so it only says they were not checked.
+  simulator), as does a climb steeper than `climb_limit_mps` (`TECS_CLMB_MAX`). The FMS warns
+  on engaging in the air when the predicted altitude misses by more than 15 m
+  (`Fms::altitude_misses`); on the ground the airspeed is unknown, so it says they were not
+  checked.
 
 ## Roadmap
 

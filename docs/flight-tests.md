@@ -33,7 +33,7 @@ Plane on the ground, propeller off or motor disarmed. Pi wired to a TELEM port.
 | Failsafe check at startup | No `WARNING:` lines: `FS_LONG_ACTN = 1`, `THR_FAILSAFE = 1`, `MAV_GCS_SYSID` not covering 1 | |
 | Guided commands check at startup | "Guided commands: present (GUIDED_P ...)" and no `WARNING:`: the firmware has the commands, and `GUIDED_P`, `TECS_SINK_MAX`, `TECS_CLMB_MAX` match `heading_gain`, `sink_limit_mps`, `climb_limit_mps`, `ROLL_LIMIT_DEG` is at least `max_bank_deg` | |
 | Airspeed check at startup | "Airspeed: cruise ... m/s, range ...-... m/s" with the real plane's values (SITL: 22, 10-30); no `WARNING:` for the mission's speeds | |
-| Plan uploaded from QGroundControl, GUIDED selected on the ground | "Mission: N route waypoints, altitudes ..." as planned; "Descents not checked ...: not flying yet" if it descends | |
+| Plan uploaded from QGroundControl, GUIDED selected on the ground | "Mission: N route waypoints, altitudes ..." as planned; "Altitudes not checked ...: not flying yet" if the altitudes change | |
 | Guided commands accepted (GUIDED on the ground, GPS fix) | No "... refused" note | |
 | Switch out of GUIDED | "Not GUIDED: FMS only watches", commands stop | |
 | Flight log | A new `logs/fms-NNNN.tlog`, replays on the Mac with "No differences" at 1x | |
@@ -69,7 +69,7 @@ control after the step.
 | 4.3 | Direct-to from flying away from waypoint 1 | Entry turn, within ~16 m of it (SITL 198° turn: 16 m) | |
 | 4.4 | Square of 90° corners, calm | Trails the arcs outside by ~20 m (SITL 17-19 m, simulator 22 m) | |
 | 4.5 | Same in wind | Worst turn ~23 m (SITL, 7 m/s), upwind turns ~12 m | |
-| 4.6 | Climb and descent, e.g. 80 → 120 → 60 m | No steep-descent `WARNING:` on engaging; climbs at once; descent starts at the top of descent (`groundspeed × height / 3 m/s`: 440 m for 60 m at 22 m/s), ~9 m high where due, there 60-150 m later | |
+| 4.6 | Climb and descent, e.g. 80 → 120 → 60 m | No altitude `WARNING:` on engaging; climbs at once; descent starts at the top of descent (`groundspeed × height / 3 m/s`: 440 m for 60 m at 22 m/s), ~9 m high where due, there 60-150 m later | |
 | 4.7 | Hold at the route's end | Right-hand orbit at the last altitude, within ~21 m in 7 m/s of wind | |
 | 4.8 | Plan changed in flight (new upload, then out of GUIDED and back) | "Plan changed", the new plan starts | |
 | 4.9 | Reversal (teardrop), calm, with room | ~435 m out from the waypoint, within ~20 m of the path (SITL 19 m). Check the fence and line of sight first | |

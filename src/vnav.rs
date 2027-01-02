@@ -6,8 +6,7 @@
 //!   waypoint's altitude. Top of descent: `groundspeed × height to lose / descent rate` before it.
 //! - Between waypoints, and after the last, hold the altitude of the last one passed.
 
-use crate::lnav::{self, Leg, Velocity};
-use crate::route::{Tuning, Waypoint};
+use crate::route::Tuning;
 
 /// Groundspeed floor for the descent path, so a slow or stationary aircraft does not get an
 /// absurdly steep path.
@@ -116,68 +115,6 @@ fn climb_or_level(target_m: f64, alt_m: f64) -> Target {
 /// Within this many meters of the target, the aircraft counts as level.
 const LEVEL_BAND_M: f64 = 5.0;
 
-/// A descent in the plan steeper than the aircraft can sink: it will arrive late. Waypoints are
-/// indexes into the plan.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SteepDescent {
-    pub from_wp: usize,
-    pub to_wp: usize,
-    pub from_alt_m: f64,
-    pub to_alt_m: f64,
-    pub distance_m: f64,
-    /// The sink rate it needs, m/s, at the groundspeed of each leg.
-    pub needed_mps: f64,
-}
-
-/// The descents between the plan's waypoints that need more than `tuning.sink_limit_mps`, flying
-/// at `airspeed_mps` in `wind`. Measured from waypoint to waypoint, the legs between them
-/// included. Fly-by turns move both ends of a descent earlier by about the same, so they are left
-/// out. Altitudes below `min_alt_m` count as `min_alt_m`, as VNAV commands them.
-pub fn steep_descents(
-    plan: &[Waypoint],
-    airspeed_mps: f64,
-    wind: Velocity,
-    tuning: &Tuning,
-) -> Vec<SteepDescent> {
-    let mut steep = Vec::new();
-    // The last waypoint with an altitude, and the distance and time flown since.
-    let mut last: Option<(usize, f64)> = None;
-    let (mut distance_m, mut time_s) = (0.0, 0.0);
-    for (i, wp) in plan.iter().enumerate() {
-        if i > 0 {
-            let leg = Leg {
-                from: plan[i - 1].point,
-                to: wp.point,
-            };
-            let groundspeed = lnav::groundspeed_on_track(leg.track_deg(), airspeed_mps, wind);
-            distance_m += leg.length_m();
-            // A headwind stronger than the airspeed: the leg cannot be flown at all.
-            time_s += leg.length_m() / groundspeed.max(0.1);
-        }
-        let Some(alt_m) = wp.alt_m.map(|a| a.max(tuning.min_alt_m)) else {
-            continue;
-        };
-        if let Some((from_wp, from_alt_m)) = last
-            && from_alt_m > alt_m
-        {
-            let needed_mps = (from_alt_m - alt_m) / time_s;
-            if needed_mps > tuning.sink_limit_mps {
-                steep.push(SteepDescent {
-                    from_wp,
-                    to_wp: i,
-                    from_alt_m,
-                    to_alt_m: alt_m,
-                    distance_m,
-                    needed_mps,
-                });
-            }
-        }
-        last = Some((i, alt_m));
-        (distance_m, time_s) = (0.0, 0.0);
-    }
-    steep
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,68 +176,5 @@ mod tests {
         let mut v = Vnav::new(vec![None, None], 60.0);
         let t = v.update(&[(1, 500.0)], 58.0, 20.0, &TUNING);
         assert_eq!((t.alt_m, t.mode), (60.0, Mode::Level));
-    }
-
-    fn north(dist_m: f64, alt_m: Option<f64>) -> Waypoint {
-        let home = lnav::Point {
-            lat: 49.0,
-            lon: 16.0,
-        };
-        Waypoint {
-            point: lnav::destination(home, 0.0, dist_m),
-            alt_m,
-            speed_mps: None,
-        }
-    }
-
-    #[test]
-    fn a_descent_steeper_than_the_sink_limit_is_found() {
-        // 140 m in 400 m at 22 m/s: 18 s, 7.7 m/s.
-        let plan = [north(0.0, Some(200.0)), north(400.0, Some(60.0))];
-        let steep = steep_descents(&plan, 22.0, Velocity::CALM, &TUNING);
-        assert_eq!(steep.len(), 1);
-        let s = &steep[0];
-        assert_eq!((s.from_wp, s.to_wp), (0, 1));
-        assert!((s.distance_m - 400.0).abs() < 1.0);
-        assert!((s.needed_mps - 7.7).abs() < 0.05, "{}", s.needed_mps);
-    }
-
-    #[test]
-    fn a_descent_within_the_limit_is_not() {
-        // 140 m in 700 m: 4.4 m/s. Climbs are never steep.
-        let plan = [
-            north(0.0, Some(200.0)),
-            north(700.0, Some(60.0)),
-            north(800.0, Some(150.0)),
-        ];
-        assert!(steep_descents(&plan, 22.0, Velocity::CALM, &TUNING).is_empty());
-    }
-
-    #[test]
-    fn a_tailwind_makes_a_descent_steeper() {
-        // 100 m in 500 m: 4.4 m/s calm, 6.0 m/s with 8 m/s behind.
-        let plan = [north(0.0, Some(150.0)), north(500.0, Some(50.0))];
-        assert!(steep_descents(&plan, 22.0, Velocity::CALM, &TUNING).is_empty());
-        let tail = Velocity::wind_from(180.0, 8.0);
-        assert_eq!(steep_descents(&plan, 22.0, tail, &TUNING).len(), 1);
-    }
-
-    #[test]
-    fn waypoints_without_altitude_add_their_legs() {
-        // 200 -> 60 m over two legs of 400 m: 800 m, 3.9 m/s.
-        let plan = [
-            north(0.0, Some(200.0)),
-            north(400.0, None),
-            north(800.0, Some(60.0)),
-        ];
-        assert!(steep_descents(&plan, 22.0, Velocity::CALM, &TUNING).is_empty());
-    }
-
-    #[test]
-    fn altitudes_below_the_minimum_count_as_the_minimum() {
-        // To 10 m is to 30 m: 120 m -> 30 m in 400 m is 5.0 m/s, not over the limit; to 10 m
-        // would have been 5.5 m/s.
-        let plan = [north(0.0, Some(120.0)), north(400.0, Some(10.0))];
-        assert!(steep_descents(&plan, 22.0, Velocity::CALM, &TUNING).is_empty());
     }
 }

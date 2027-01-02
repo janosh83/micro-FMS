@@ -35,6 +35,20 @@ pub struct Output {
     pub airspeed_mps: Option<f64>,
 }
 
+/// A waypoint whose altitude the aircraft is predicted to miss: see `Fms::altitude_misses`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AltitudeMiss {
+    /// The waypoint's number in the plan, from 1.
+    pub wp: usize,
+    /// What VNAV will command there: the plan's altitude, at least the minimum altitude.
+    pub due_m: f64,
+    pub predicted_m: f64,
+}
+
+/// Misses smaller than this are not reported: descents trail their path by ~9 m anyway
+/// (ArduPlane's lag), so every descent would be.
+pub const ALTITUDE_MISS_M: f64 = 15.0;
+
 /// An `enum` whose variants carry data, unlike Python's `Enum`: each phase holds exactly what it
 /// needs, and there is no route to misuse while in `Standby`.
 /// The variants with `{ ... }` have named fields, like a small struct each.
@@ -221,6 +235,32 @@ impl Fms {
         ))
     }
 
+    /// The waypoints ahead whose altitude the aircraft is predicted to miss by more than
+    /// `ALTITUDE_MISS_M` where it is due: a climb or descent steeper than the plane's limits, in
+    /// this wind and at these airspeeds. Empty unless flying a route.
+    pub fn altitude_misses(&self, nav: Nav) -> Vec<AltitudeMiss> {
+        let Some(prediction) = self.predict(nav) else {
+            return Vec::new();
+        };
+        let min_alt_m = self.tuning.min_alt_m;
+        prediction
+            .waypoints
+            .iter()
+            // `filter_map` keeps only the `Some`s: waypoints with an altitude and a prediction,
+            // missed by more than the margin.
+            .filter_map(|w| {
+                // The route's point k is the plan's waypoint k, counted from 1.
+                let due_m = self.plan.get(w.index - 1)?.alt_m?.max(min_alt_m);
+                let predicted_m = w.alt_m?;
+                ((predicted_m - due_m).abs() > ALTITUDE_MISS_M).then_some(AltitudeMiss {
+                    wp: w.index,
+                    due_m,
+                    predicted_m,
+                })
+            })
+            .collect()
+    }
+
     /// What to command this cycle, `None` if there is nothing to fly. Moves through the route
     /// and into `Hold` only while `in_control`; otherwise it shows what it would command.
     pub fn update(&mut self, nav: Nav, in_control: bool) -> Option<Output> {
@@ -374,6 +414,88 @@ mod tests {
         fms.engage(Some(start));
         let time = fms.predict(start).unwrap().time_s;
         assert!((time - 1113.2 / 18.0).abs() < 0.1, "{time} s");
+    }
+
+    /// A waypoint `dist_m` north of 49° N, 16° E.
+    fn north(dist_m: f64, alt_m: Option<f64>) -> Waypoint {
+        let home = Point {
+            lat: 49.0,
+            lon: 16.0,
+        };
+        Waypoint {
+            point: lnav::destination(home, 0.0, dist_m),
+            alt_m,
+            speed_mps: None,
+        }
+    }
+
+    /// The misses predicted on engaging `plan` at 49° N, 16° E at `alt_m`, flying north at
+    /// 22 m/s through the air (the cruise airspeed) in `wind`.
+    fn misses(plan: Vec<Waypoint>, alt_m: f64, wind: Velocity) -> Vec<AltitudeMiss> {
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_cruise_airspeed(Some(22.0));
+        fms.set_plan(plan);
+        let air = Velocity::towards(0.0, 22.0);
+        let nav = Nav {
+            position: Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+            ground: Velocity {
+                north_mps: air.north_mps + wind.north_mps,
+                east_mps: air.east_mps + wind.east_mps,
+            },
+            wind,
+            alt_m,
+        };
+        fms.engage(Some(nav));
+        fms.altitude_misses(nav)
+    }
+
+    #[test]
+    fn a_descent_steeper_than_the_sink_limit_is_a_miss() {
+        // 140 m in 400 m at 22 m/s: 18 s, 7.7 m/s.
+        let plan = vec![north(1000.0, Some(200.0)), north(1400.0, Some(60.0))];
+        let m = misses(plan, 200.0, Velocity::CALM);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].wp, m[0].due_m), (2, 60.0));
+        assert!(m[0].predicted_m > 100.0, "{m:?}");
+    }
+
+    #[test]
+    fn climbs_and_descents_within_the_limits_are_not() {
+        // Down 140 m in 1000 m (3.1 m/s), then up 90 m in 1000 m.
+        let plan = vec![
+            north(1000.0, Some(200.0)),
+            north(2000.0, Some(60.0)),
+            north(3000.0, Some(150.0)),
+        ];
+        assert_eq!(misses(plan, 200.0, Velocity::CALM), []);
+    }
+
+    #[test]
+    fn a_climb_steeper_than_the_climb_limit_is_a_miss() {
+        // Up 150 m in 500 m: 23 s at 22 m/s, 6.6 m/s.
+        let plan = vec![north(1000.0, Some(50.0)), north(1500.0, Some(200.0))];
+        let m = misses(plan, 50.0, Velocity::CALM);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].predicted_m < 185.0, "{m:?}");
+    }
+
+    #[test]
+    fn a_tailwind_makes_a_descent_steeper() {
+        // 100 m in 400 m: 11 m high calm, 34 m with 8 m/s behind (30 m/s over the ground).
+        let plan = vec![north(1000.0, Some(150.0)), north(1400.0, Some(50.0))];
+        assert_eq!(misses(plan.clone(), 150.0, Velocity::CALM), []);
+        let tail = Velocity::wind_from(180.0, 8.0);
+        assert_eq!(misses(plan, 150.0, tail).len(), 1);
+    }
+
+    #[test]
+    fn altitudes_below_the_minimum_count_as_the_minimum() {
+        // Down to 10 m is down to 30 m, as VNAV commands: reached.
+        let plan = vec![north(1000.0, Some(60.0)), north(2000.0, Some(10.0))];
+        assert_eq!(misses(plan, 60.0, Velocity::CALM), []);
     }
 
     #[test]
