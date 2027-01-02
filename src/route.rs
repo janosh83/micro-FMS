@@ -109,6 +109,17 @@ impl Segment {
             Segment::Line(leg) => leg.to,
         }
     }
+
+    /// The point `s_m` along it from its start (beyond its ends on a line's extension).
+    pub fn point_at(&self, s_m: f64) -> Point {
+        match self {
+            Segment::Arc(arc) => {
+                let turned_deg = (s_m / arc.radius_m).to_degrees() * arc.sweep_deg.signum();
+                lnav::destination(arc.center, arc.start_bearing_deg + turned_deg, arc.radius_m)
+            }
+            Segment::Line(leg) => lnav::destination(leg.from, leg.track_deg(), s_m),
+        }
+    }
 }
 
 /// A piece of the path ahead, in the order it will be flown.
@@ -119,6 +130,9 @@ pub struct Piece {
     pub segment: Segment,
     /// Meters of it still to fly: all of it, except for the piece the aircraft is on.
     pub length_m: f64,
+    /// Where on `segment` this piece starts, meters from the segment's start: 0 for a whole
+    /// segment. A route leg's piece starts where the aircraft or the turn before it is abeam.
+    pub start_m: f64,
     /// The route's active leg (`Route::active_leg`) while it is flown. The turn onto a leg
     /// belongs to that leg, as the route moves on when the turn starts.
     pub leg: usize,
@@ -144,6 +158,22 @@ pub struct PathAhead {
     /// Each waypoint the route has not yet moved on past, in order. The one a turn under way is
     /// rounding is no longer among them: the route moved on when the turn started.
     pub waypoints: Vec<WaypointAhead>,
+}
+
+impl PathAhead {
+    /// The point `distance_m` along the path; the end of the route beyond it. `None` if the path
+    /// is empty.
+    pub fn point_at(&self, distance_m: f64) -> Option<Point> {
+        let mut left_m = distance_m.max(0.0);
+        for piece in &self.pieces {
+            if left_m <= piece.length_m {
+                return Some(piece.segment.point_at(piece.start_m + left_m));
+            }
+            left_m -= piece.length_m;
+        }
+        let last = self.pieces.last()?;
+        Some(last.segment.point_at(last.start_m + last.length_m))
+    }
 }
 
 pub struct Route {
@@ -259,13 +289,15 @@ impl Route {
                 // Only the first is under way; its guidance says how much of it is left.
                 self.guide_segment(segment, aircraft, ground.speed_mps())
                     .remaining_m
-                    .max(0.0)
+                    .clamp(0.0, segment.length_m())
             } else {
                 segment.length_m()
             };
             path.pieces.push(Piece {
                 segment,
                 length_m,
+                // What is left of a segment is its end.
+                start_m: segment.length_m() - length_m,
                 leg: self.active,
             });
             distance_m += length_m;
@@ -284,6 +316,8 @@ impl Route {
             path.pieces.push(Piece {
                 segment: Segment::Line(leg),
                 length_m: line_m,
+                // Negative after a teardrop, whose turn back ends behind the leg's start.
+                start_m: leg.length_m() - to_waypoint_m,
                 leg: i,
             });
             distance_m += line_m;
@@ -296,6 +330,7 @@ impl Route {
                     path.pieces.push(Piece {
                         segment: *segment,
                         length_m: segment.length_m(),
+                        start_m: 0.0,
                         leg: i + 1,
                     });
                     distance_m += segment.length_m();
@@ -699,6 +734,33 @@ mod tests {
         // The corner being turned is behind: the route moved on when the turn started.
         assert_eq!(path.waypoints.len(), 1);
         assert_eq!(path.waypoints[0].index, 2);
+    }
+
+    #[test]
+    fn points_along_the_path() {
+        let r = north_then_east();
+        let aircraft = before_corner(100.0);
+        let path = r.path_ahead(aircraft, NORTH_15, Velocity::CALM);
+        let close = |a: Point, b: Point| Leg { from: a, to: b }.length_m() < 0.5;
+        assert!(close(path.point_at(0.0).unwrap(), aircraft));
+        // The end of the route, and beyond it.
+        let end = Point {
+            lat: 49.01,
+            lon: 16.01,
+        };
+        let total: f64 = path.pieces.iter().map(|p| p.length_m).sum();
+        assert!(close(path.point_at(total).unwrap(), end));
+        assert!(close(path.point_at(total + 500.0).unwrap(), end));
+        // Halfway round the corner's arc: on its circle, 45° round.
+        let Segment::Arc(arc) = path.pieces[1].segment else {
+            panic!("a fly-by arc")
+        };
+        let mid = path
+            .point_at(path.pieces[0].length_m + arc.length_m() / 2.0)
+            .unwrap();
+        let expected = lnav::destination(arc.center, arc.start_bearing_deg + 45.0, arc.radius_m);
+        assert!(close(mid, expected));
+        assert_eq!(PathAhead::default().point_at(10.0), None);
     }
 
     #[test]

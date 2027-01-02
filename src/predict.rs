@@ -11,7 +11,7 @@
 //! most at the climb and sink limits: the simulator's model, fitted to SITL). Climbing and
 //! descending are taken not to change the groundspeed.
 
-use crate::lnav::{self, Velocity};
+use crate::lnav::{self, Point, Velocity};
 use crate::route::{PathAhead, Segment, Tuning};
 use crate::vnav::{Mode, Vnav};
 
@@ -108,6 +108,7 @@ pub struct WaypointEta {
 pub struct VerticalPoint {
     pub kind: VerticalKind,
     pub distance_m: f64,
+    pub position: Point,
     /// The aircraft's altitude there.
     pub alt_m: f64,
 }
@@ -230,10 +231,13 @@ fn fly_vertical(
             (p, Mode::Descent) if p != Some(Mode::Descent) => Some(VerticalKind::TopOfDescent),
             _ => None,
         };
-        if let Some(kind) = kind {
+        if let Some(kind) = kind
+            && let Some(position) = path.point_at(d)
+        {
             points.push(VerticalPoint {
                 kind,
                 distance_m: d,
+                position,
                 alt_m,
             });
         }
@@ -340,6 +344,7 @@ mod tests {
                 to: lnav::destination(START, track_deg, length_m),
             }),
             length_m,
+            start_m: 0.0,
             leg: 0,
         }
     }
@@ -355,6 +360,7 @@ mod tests {
         Piece {
             segment: Segment::Arc(arc),
             length_m: arc.length_m(),
+            start_m: 0.0,
             leg: 0,
         }
     }

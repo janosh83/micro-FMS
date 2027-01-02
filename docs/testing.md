@@ -372,7 +372,19 @@ Altitudes, 2027-01-02, `sim.rs` (`predicted_altitudes_match_the_flights`): predi
 against the altitude flown where the route moved on past each waypoint. Within 0.8 m for the
 square (calm and 8 m/s of wind), the reversals and a descent too steep for the sink limit (150 to
 60 m in 300 m, needing 6.6 m/s: 82.5 m predicted and flown). The prediction flies the simulator's
-own altitude model, so this checks flying VNAV ahead, not the model. Not yet checked in SITL.
+own altitude model, so this checks flying VNAV ahead, not the model.
+
+Against SITL: `fms-0035.tlog` (flown before the altitude predictions) replayed at 10x, the
+prediction on leg 2 against the altitudes SITL flew where the route moved on:
+
+| Waypoint | Predicted | SITL |
+|---|---|---|
+| WP3, climb 50 → 100 m | 99.9 m | 100.5 m |
+| WP6, descent 100 → 50 m | 59.0 m | 59.3 m |
+
+On the map: T/C at 96 m after WP2 (VNAV levels within 5 m of its target), T/D at 100 m before
+WP6. The page's table code, run in Node on the snapshot with a miss set by hand, showed `100→72`
+in amber. Not yet seen in a browser.
 
 The warning for missed altitudes (`Fms::altitude_misses`, on engaging in the air) replaces the
 one for steep descents (`vnav::steep_descents`, on downloading). Its cases carried over: 140 m

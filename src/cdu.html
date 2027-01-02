@@ -44,6 +44,7 @@
   #fpl th:first-child, #fpl td:first-child { text-align: left; padding-left: 0; }
   #fpl .passed td { color: var(--dim); }
   #fpl .next td { color: var(--magenta); font-weight: 700; }
+  #fpl td.miss { color: var(--amber); }
   #fpl .total td { border-top: 1px solid var(--line); color: var(--dim); padding-top: 3px; }
   #log { max-height: 260px; overflow-y: auto; font-size: 12px; }
   #log div { display: flex; gap: 8px; padding: 1px 0; }
@@ -63,6 +64,7 @@
     <div><span class="sw" style="background:var(--text)"></span>route, dashed: next turn</div>
     <div><span class="sw" style="background:var(--cyan)"></span>aircraft, track flown</div>
     <div><span class="sw" style="background:var(--green)"></span>commanded course</div>
+    <div><span class="sw" style="background:var(--amber)"></span>top of climb / descent (T/C, T/D)</div>
   </div>
 </div>
 <div id="panel">
@@ -198,8 +200,11 @@ function planRows(s) {
   const rows = s.plan.map((fix, i) => {
     const n = i + 1, w = ahead.get(n);
     const cls = w ? (n === next ? "next" : "") : (p || s.hold ? "passed" : "");
+    // A predicted miss (more than the FMS warns at): planned → predicted, in amber.
+    const alt = fix.alt_m === null ? "—" : fix.alt_m.toFixed(0) +
+      (w && w.alt_miss ? "→" + w.alt_m.toFixed(0) : "");
     return `<tr class="${cls}"><td>WP${n}</td>` +
-      `<td>${fix.alt_m === null ? "—" : fix.alt_m.toFixed(0)}</td>` +
+      `<td${w && w.alt_miss ? ' class="miss"' : ""}>${alt}</td>` +
       `<td>${fix.speed_mps === null ? "—" : fix.speed_mps.toFixed(0)}</td>` +
       (w ? `<td>${dist(w.distance_m)}</td><td>${ete(w.time_s)}</td><td>${eta(w.time_s)}</td>`
          : `<td></td><td></td><td></td>`) + `</tr>`;
@@ -267,6 +272,14 @@ function draw(s) {
     ctx.save(); ctx.translate(q.x, q.y); ctx.rotate(Math.PI / 4); ctx.fillRect(-4, -4, 8, 8); ctx.restore();
     label(q.x + 8, q.y - 8, "WP" + (i + 1) + (p.alt_m === null ? "" : " " + p.alt_m.toFixed(0) + "m"), "#d7dee8");
   });
+
+  // Tops of climb and descent ahead, where the prediction puts them.
+  for (const v of s.prediction ? s.prediction.vertical : []) {
+    const q = S(v.at);
+    ctx.fillStyle = "#fbbf24";
+    ctx.beginPath(); ctx.arc(q.x, q.y, 4, 0, 2 * Math.PI); ctx.fill();
+    label(q.x + 7, q.y + 14, v.label + " " + v.alt_m.toFixed(0) + "m", "#fbbf24");
+  }
 
   // Trail and aircraft.
   if (trail.length > 1) {

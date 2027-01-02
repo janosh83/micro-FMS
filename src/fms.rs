@@ -239,9 +239,11 @@ impl Fms {
     /// `ALTITUDE_MISS_M` where it is due: a climb or descent steeper than the plane's limits, in
     /// this wind and at these airspeeds. Empty unless flying a route.
     pub fn altitude_misses(&self, nav: Nav) -> Vec<AltitudeMiss> {
-        let Some(prediction) = self.predict(nav) else {
-            return Vec::new();
-        };
+        self.predict(nav).map_or(Vec::new(), |p| self.misses_in(&p))
+    }
+
+    /// `altitude_misses` for a prediction already made.
+    pub fn misses_in(&self, prediction: &Prediction) -> Vec<AltitudeMiss> {
         let min_alt_m = self.tuning.min_alt_m;
         prediction
             .waypoints

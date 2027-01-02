@@ -88,7 +88,7 @@ flown times (`docs/testing.md`, "Predictions"). More to come: see the roadmap in
 A read-only page served by the FMS, at `http://<pi address>:8080/` (`http://localhost:8080` when
 running on the Mac). It shows the route, the active leg and what is left of the turn onto it (a
 teardrop's arcs and line too), the next turn dashed as planned for the current wind, the hold, the
-aircraft and its trail, the commanded course, phases and modes, wind, position age, and an event log. It is self-contained (no
+aircraft and its trail, the commanded course, the tops of climb and descent, phases and modes, wind, position age, and an event log. It is self-contained (no
 internet needed at the field) and updates twice a second by server-sent events. `GET /api/state`
 gives the same data as JSON.
 
@@ -96,7 +96,9 @@ The flight plan table lists every waypoint with its altitude and speed (`—`: n
 While enroute it adds the predictions for the waypoints ahead: distance along the path (to abeam
 the waypoint, halfway round its turn), time to go (ETE) and clock time of arrival (ETA, by the
 phone's or computer's clock), and a total to the end of the route. Passed waypoints are dimmed,
-the next one is magenta. The times are rough for the first half minute or so after takeoff, while
+the next one is magenta. Where the predicted altitude misses the plan's by more than 15 m (the
+same as the `WARNING:`), the ALT cell turns amber as planned→predicted, e.g. `60→83`. The map
+marks the tops of climb and descent ahead (T/C, T/D, amber) with the altitude there. The times are rough for the first half minute or so after takeoff, while
 ArduPilot's wind estimate settles (see "Predictions").
 
 It listens on every network by default. It accepts no input.

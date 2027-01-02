@@ -11,7 +11,7 @@
 
 use crate::fms::{Fms, Nav, Phase};
 use crate::lnav::{self, Arc, Guidance, Orbit, Point, Velocity};
-use crate::predict::Prediction;
+use crate::predict::{Prediction, VerticalKind};
 use crate::route::Segment;
 use crate::vnav;
 use axum::Router;
@@ -61,7 +61,7 @@ pub struct LogEntry {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct LatLon {
     pub lat: f64,
     pub lon: f64,
@@ -114,6 +114,8 @@ pub struct PredictionView {
     pub waypoints: Vec<WaypointEta>,
     pub distance_m: f64,
     pub time_s: f64,
+    /// Tops of climb and descent ahead, for the map.
+    pub vertical: Vec<VerticalMarker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -123,6 +125,18 @@ pub struct WaypointEta {
     /// To where the aircraft is abeam it, along the path.
     pub distance_m: f64,
     pub time_s: f64,
+    /// Predicted altitude where the waypoint's is due.
+    pub alt_m: Option<f64>,
+    /// Missed by more than the margin the FMS warns at (`fms::ALTITUDE_MISS_M`).
+    pub alt_miss: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct VerticalMarker {
+    /// "T/C" (top of climb) or "T/D" (top of descent).
+    pub label: &'static str,
+    pub at: LatLon,
+    pub alt_m: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,8 +227,9 @@ impl From<Orbit> for Circle {
     }
 }
 
-impl From<Prediction> for PredictionView {
-    fn from(p: Prediction) -> Self {
+impl PredictionView {
+    /// `missed`: the numbers of the waypoints whose altitude is missed (`Fms::misses_in`).
+    fn new(p: &Prediction, missed: &[usize]) -> Self {
         PredictionView {
             waypoints: p
                 .waypoints
@@ -225,10 +240,24 @@ impl From<Prediction> for PredictionView {
                     wp: w.index,
                     distance_m: w.distance_m,
                     time_s: w.time_s,
+                    alt_m: w.alt_m,
+                    alt_miss: missed.contains(&w.index),
                 })
                 .collect(),
             distance_m: p.distance_m,
             time_s: p.time_s,
+            vertical: p
+                .vertical
+                .iter()
+                .map(|v| VerticalMarker {
+                    label: match v.kind {
+                        VerticalKind::TopOfClimb => "T/C",
+                        VerticalKind::TopOfDescent => "T/D",
+                    },
+                    at: v.position.into(),
+                    alt_m: v.alt_m,
+                })
+                .collect(),
         }
     }
 }
@@ -293,7 +322,10 @@ impl Snapshot {
         };
         // `and_then` chains two steps that may each give `None`: no position, or nothing to
         // predict (not enroute).
-        let prediction = nav.and_then(|n| fms.predict(n)).map(PredictionView::from);
+        let prediction = nav.and_then(|n| fms.predict(n)).map(|p| {
+            let missed: Vec<usize> = fms.misses_in(&p).iter().map(|m| m.wp).collect();
+            PredictionView::new(&p, &missed)
+        });
         Snapshot {
             connected: true,
             phase: phase_label,
@@ -428,6 +460,44 @@ mod tests {
         // the last leg goes north too.
         assert!(route.turn.is_empty());
         assert_eq!(route.turn_ahead.len(), 1, "a fly-by of 0°, one arc");
+    }
+
+    #[test]
+    fn snapshot_shows_missed_altitudes_and_tops_of_climb_and_descent() {
+        let mut fms = Fms::new(Tuning::default());
+        let wp = |lat, alt| Waypoint {
+            point: Point { lat, lon: 16.0 },
+            alt_m: Some(alt),
+            speed_mps: None,
+        };
+        // 100 m up in 222 m (11 s at 20 m/s): missed. Then level, and down 90 m in 1113 m.
+        fms.set_plan(vec![wp(49.002, 150.0), wp(49.03, 150.0), wp(49.04, 60.0)]);
+        let nav = crate::fms::Nav {
+            position: Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+            ground: Velocity::towards(0.0, 20.0),
+            wind: Velocity::CALM,
+            alt_m: 50.0,
+        };
+        fms.engage(Some(nav));
+        let p = Snapshot::of_fms(&fms, "ENROUTE".to_string(), Some(nav))
+            .prediction
+            .unwrap();
+        let missed: Vec<bool> = p.waypoints.iter().map(|w| w.alt_miss).collect();
+        assert_eq!(missed, [true, false, false]);
+        assert!(p.waypoints[0].alt_m.unwrap() < 135.0);
+        let labels: Vec<&str> = p.vertical.iter().map(|v| v.label).collect();
+        assert_eq!(labels, ["T/C", "T/D"]);
+        // The climb ends after WP1, the descent starts before WP3: 90 m at 3 m/s and 20 m/s is
+        // 600 m, 0.0054° of latitude.
+        assert!(p.vertical[0].at.lat > 49.002 && p.vertical[0].at.lat < 49.03);
+        assert!(
+            (p.vertical[1].at.lat - (49.04 - 0.0054)).abs() < 0.0003,
+            "{:?}",
+            p.vertical[1]
+        );
     }
 
     #[test]
