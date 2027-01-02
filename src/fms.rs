@@ -10,7 +10,7 @@
 //! Each phase carries its own VNAV, so altitude is commanded alongside the course.
 
 use crate::lnav::{self, Guidance, Orbit, Point, Velocity};
-use crate::predict::{self, Prediction};
+use crate::predict::{self, Prediction, VerticalStart};
 use crate::route::{Route, Tuning, Waypoint};
 use crate::vnav::{self, Vnav};
 
@@ -188,7 +188,7 @@ impl Fms {
     /// Where the mission sets none, ArduPlane flies its cruise airspeed (`AIRSPEED_CRUISE`);
     /// until that is read, the current airspeed stands in for it.
     pub fn predict(&self, nav: Nav) -> Option<Prediction> {
-        let Phase::Enroute { route, .. } = &self.phase else {
+        let Phase::Enroute { route, vnav } = &self.phase else {
             return None;
         };
         // The mission's and ArduPlane's airspeeds are equivalent airspeeds: made true by the
@@ -208,7 +208,17 @@ impl Fms {
                 .and_then(|wp| wp.speed_mps)
                 .map_or(cruise_mps, |s| s * ratio)
         };
-        Some(predict::predict(&path, airspeed_on_leg, nav.wind))
+        let vertical = VerticalStart {
+            vnav: vnav.clone(),
+            alt_m: nav.alt_m,
+            tuning: self.tuning,
+        };
+        Some(predict::predict(
+            &path,
+            airspeed_on_leg,
+            nav.wind,
+            Some(vertical),
+        ))
     }
 
     /// What to command this cycle, `None` if there is nothing to fly. Moves through the route

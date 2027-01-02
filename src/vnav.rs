@@ -28,6 +28,8 @@ pub struct Target {
     pub mode: Mode,
 }
 
+/// `Clone` so the predictions can fly a copy ahead without moving the real one on.
+#[derive(Debug, Clone)]
 pub struct Vnav {
     /// Altitude of each route waypoint, by the route's waypoint index (`None` = no constraint).
     altitudes: Vec<Option<f64>>,

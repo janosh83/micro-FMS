@@ -368,6 +368,12 @@ airspeed is along the flight path, while groundspeed minus wind is only its hori
 `VFR_HUD.climb` in the true airspeed (`hypot`), the same samples give 1.00-1.01, and the ratio was
 1.008 on engaging, 1.02-1.03 later.
 
+Altitudes, 2027-01-02, `sim.rs` (`predicted_altitudes_match_the_flights`): predicted on engaging
+against the altitude flown where the route moved on past each waypoint. Within 0.8 m for the
+square (calm and 8 m/s of wind), the reversals and a descent too steep for the sink limit (150 to
+60 m in 300 m, needing 6.6 m/s: 82.5 m predicted and flown). The prediction flies the simulator's
+own altitude model, so this checks flying VNAV ahead, not the model. Not yet checked in SITL.
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

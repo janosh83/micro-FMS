@@ -828,9 +828,17 @@ mod tests {
         ]
     }
 
-    /// For each waypoint: its number, the seconds to where the route moves on past it as
-    /// predicted on engaging, and as flown (to the 0.5 s of a tick).
-    fn predicted_and_flown(plan: Vec<Waypoint>, start: Plane) -> Vec<(usize, f64, f64)> {
+    /// A waypoint as predicted on engaging and as flown, where the route moved on past it.
+    struct Compared {
+        wp: usize,
+        predicted_s: f64,
+        /// To the 0.5 s of a tick.
+        flown_s: f64,
+        predicted_alt_m: f64,
+        flown_alt_m: f64,
+    }
+
+    fn predicted_and_flown(plan: Vec<Waypoint>, start: Plane) -> Vec<Compared> {
         let mut fms = Fms::new(Tuning::default());
         fms.set_plan(plan);
         fms.engage(Some(start.nav()));
@@ -844,9 +852,14 @@ mod tests {
                 let flown = samples
                     .iter()
                     .find(|s| s.leg.is_none_or(|(leg, _)| leg > w.index))
-                    .map(|s| s.t_s)
                     .expect("never got past the waypoint");
-                (w.index, w.sequence_s, flown)
+                Compared {
+                    wp: w.index,
+                    predicted_s: w.sequence_s,
+                    flown_s: flown.t_s,
+                    predicted_alt_m: w.alt_m.expect("altitudes predicted"),
+                    flown_alt_m: flown.nav.alt_m,
+                }
             })
             .collect()
     }
@@ -880,6 +893,7 @@ mod tests {
             let times = predicted_and_flown(plan, start);
             let text: Vec<String> = times
                 .iter()
+                .map(|c| (c.wp, c.predicted_s, c.flown_s))
                 .map(|(wp, predicted, flown)| {
                     format!(
                         "WP{wp} {predicted:.1}/{flown:.1} s ({:+.1}%)",
@@ -888,9 +902,52 @@ mod tests {
                 })
                 .collect();
             println!("{name}: predicted/flown {}", text.join(", "));
-            for (wp, predicted, flown) in times {
+            for (wp, predicted, flown) in times.iter().map(|c| (c.wp, c.predicted_s, c.flown_s)) {
                 let error = (predicted - flown) / flown;
                 assert!(error.abs() < 0.04, "{name}, WP{wp}: {:+.1}%", error * 100.0);
+            }
+        }
+    }
+
+    /// Climbs 50 -> 150 m, then down to 60 m in 300 m: it needs 6.6 m/s at 22 m/s, more than
+    /// the 5 m/s sink limit, so it arrives high.
+    fn steep_plan() -> Vec<Waypoint> {
+        vec![
+            wp(0.0, 1500.0, 150.0),
+            wp(0.0, 1800.0, 60.0),
+            wp(0.0, 3500.0, 60.0),
+        ]
+    }
+
+    /// The altitudes predicted on engaging against the flights, where each waypoint's altitude is
+    /// due: `cargo test predicted_altitudes -- --nocapture`. Flown: within 0.8 m everywhere (the
+    /// square's descent to 60 m: 68.9 predicted, 68.8 flown; the steep one 82.5 and 82.5). The
+    /// prediction uses the simulator's altitude model, so this checks the flying ahead of VNAV,
+    /// not the model: that needs SITL.
+    #[test]
+    fn predicted_altitudes_match_the_flights() {
+        let model = Model::default();
+        let (reversals, reversals_start) = sitl_route(Velocity::CALM, &model);
+        let cases = [
+            ("square, calm", square(), plane(Velocity::CALM)),
+            (
+                "square, 8 m/s from the west",
+                square(),
+                plane(Velocity::wind_from(270.0, 8.0)),
+            ),
+            ("reversals, calm", reversals, reversals_start),
+            ("steep descent", steep_plan(), plane(Velocity::CALM)),
+        ];
+        for (name, plan, start) in cases {
+            let compared = predicted_and_flown(plan, start);
+            let text: Vec<String> = compared
+                .iter()
+                .map(|c| format!("WP{} {:.1}/{:.1} m", c.wp, c.predicted_alt_m, c.flown_alt_m))
+                .collect();
+            println!("{name}: altitude predicted/flown {}", text.join(", "));
+            for c in &compared {
+                let error = c.predicted_alt_m - c.flown_alt_m;
+                assert!(error.abs() < 3.0, "{name}, WP{}: {error:+.1} m", c.wp);
             }
         }
     }

@@ -5,9 +5,23 @@
 //! on a line at the groundspeed of its track, on an arc in steps, as its track turns. Speed
 //! changes are taken as instant (SITL needs ~11 s to go from 16 to 28 m/s) and the aircraft as
 //! flying the path exactly; it trails the arcs a little, so real turns take slightly longer.
+//!
+//! Altitudes: a copy of the FMS's own VNAV is flown along the same path and times, and the
+//! aircraft follows its targets as ArduPlane does (approaching them with a time constant, at
+//! most at the climb and sink limits: the simulator's model, fitted to SITL). Climbing and
+//! descending are taken not to change the groundspeed.
 
 use crate::lnav::{self, Velocity};
-use crate::route::{PathAhead, Segment};
+use crate::route::{PathAhead, Segment, Tuning};
+use crate::vnav::{Mode, Vnav};
+
+/// The altitude is flown ahead in steps of this.
+const VERTICAL_STEP_S: f64 = 0.5;
+
+/// Time constant of the altitude approaching its target, before the rate limits: the
+/// simulator's (`sim::Model::alt_time_s`), fitted to SITL, where descents trail the path by
+/// ~10 m at 3 m/s.
+const ALT_TIME_S: f64 = 3.0;
 
 /// Arcs are flown in steps of at most this much turn, each at its middle's groundspeed.
 const ARC_STEP_DEG: f64 = 5.0;
@@ -81,6 +95,34 @@ pub struct WaypointEta {
     pub time_s: f64,
     /// Seconds to where the route moves on past it (where its turn starts).
     pub sequence_s: f64,
+    /// Altitude there, where the waypoint's altitude is due (see `route::WaypointAhead`);
+    /// `None` when altitudes were not predicted.
+    pub alt_m: Option<f64>,
+}
+
+/// Where a climb ends or a descent starts, along the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VerticalPoint {
+    pub kind: VerticalKind,
+    pub distance_m: f64,
+    /// The aircraft's altitude there.
+    pub alt_m: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VerticalKind {
+    /// Top of climb: VNAV stops climbing, the aircraft is within 5 m of its target.
+    TopOfClimb,
+    /// Top of descent: VNAV starts down its descent path.
+    TopOfDescent,
+}
+
+/// What the altitude predictions start from: a copy of the FMS's VNAV, the aircraft's altitude
+/// and the settings (climb and sink limits, descent rate, minimum altitude).
+pub struct VerticalStart {
+    pub vnav: Vnav,
+    pub alt_m: f64,
+    pub tuning: Tuning,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -90,6 +132,8 @@ pub struct Prediction {
     /// To the end of the route (the last waypoint).
     pub distance_m: f64,
     pub time_s: f64,
+    /// Tops of climb and descent ahead, in order; empty when altitudes were not predicted.
+    pub vertical: Vec<VerticalPoint>,
 }
 
 /// Distance and time along the path, at the end of each piece and of each step on an arc:
@@ -127,10 +171,84 @@ impl Profile {
         }
         self.last().1
     }
+
+    /// Meters along the path at `time_s`, and the groundspeed there.
+    fn at_time(&self, time_s: f64) -> (f64, f64) {
+        for pair in self.points.windows(2) {
+            let ((m0, s0), (m1, s1)) = (pair[0], pair[1]);
+            if time_s <= s1 && s1 > s0 {
+                let speed = (m1 - m0) / (s1 - s0);
+                return (m0 + speed * (time_s - s0).max(0.0), speed);
+            }
+        }
+        (self.last().0, 0.0)
+    }
+}
+
+/// The altitudes along the path: at each waypoint's due point (`sequence_m`, in the order of
+/// `due_m`), and the tops of climb and descent. Flies `start.vnav` ahead as the FMS would.
+fn fly_vertical(
+    profile: &Profile,
+    path: &PathAhead,
+    start: VerticalStart,
+) -> (Vec<f64>, Vec<VerticalPoint>) {
+    let VerticalStart {
+        mut vnav,
+        mut alt_m,
+        tuning,
+    } = start;
+    let total_s = profile.last().1;
+    let mut due_alt = Vec::with_capacity(path.waypoints.len());
+    let mut points = Vec::new();
+    let mut previous: Option<Mode> = None;
+    let mut t = 0.0;
+    loop {
+        let (d, groundspeed) = profile.at_time(t);
+        // Waypoints whose due point has been reached: the route has moved on past them.
+        while let Some(w) = path.waypoints.get(due_alt.len())
+            && w.sequence_m <= d
+        {
+            due_alt.push(alt_m);
+        }
+        if t >= total_s {
+            break;
+        }
+        // What VNAV sees from here: the waypoints not yet passed, and how far to each.
+        let ahead: Vec<(usize, f64)> = path
+            .waypoints
+            .iter()
+            .filter(|w| w.sequence_m > d)
+            .map(|w| (w.index, w.sequence_m - d))
+            .collect();
+        let target = vnav.update(&ahead, alt_m, groundspeed, &tuning);
+        let kind = match (previous, target.mode) {
+            (Some(Mode::Climb), m) if m != Mode::Climb => Some(VerticalKind::TopOfClimb),
+            (p, Mode::Descent) if p != Some(Mode::Descent) => Some(VerticalKind::TopOfDescent),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            points.push(VerticalPoint {
+                kind,
+                distance_m: d,
+                alt_m,
+            });
+        }
+        previous = Some(target.mode);
+        let rate = ((target.alt_m - alt_m) / ALT_TIME_S)
+            .clamp(-tuning.sink_limit_mps, tuning.climb_limit_mps);
+        let dt = VERTICAL_STEP_S.min(total_s - t);
+        alt_m += rate * dt;
+        t += dt;
+    }
+    // The end of the route: the last waypoint's due point, which rounding may leave a hair
+    // ahead of the distance reached.
+    due_alt.resize(path.waypoints.len(), alt_m);
+    (due_alt, points)
 }
 
 /// Predicts the time to each waypoint of `path`. `airspeed_on_leg` gives the airspeed flown
 /// while the route's active leg is `i` (see `route::Piece::leg`); `wind` is taken to stay as is.
+/// With `vertical`, the altitudes too.
 ///
 /// `impl Fn(usize) -> f64` accepts any function or closure of that shape, like passing a
 /// callable in Python, but checked at compile time (and without the cost of a call through a
@@ -139,6 +257,7 @@ pub fn predict(
     path: &PathAhead,
     airspeed_on_leg: impl Fn(usize) -> f64,
     wind: Velocity,
+    vertical: Option<VerticalStart>,
 ) -> Prediction {
     let mut profile = Profile {
         points: vec![(0.0, 0.0)],
@@ -172,14 +291,20 @@ pub fn predict(
         }
     }
 
+    let (due_alt, vertical) = match vertical {
+        Some(start) => fly_vertical(&profile, path, start),
+        None => (Vec::new(), Vec::new()),
+    };
     let waypoints = path
         .waypoints
         .iter()
-        .map(|w| WaypointEta {
+        .enumerate()
+        .map(|(i, w)| WaypointEta {
             index: w.index,
             distance_m: w.abeam_m,
             time_s: profile.time_at(w.abeam_m),
             sequence_s: profile.time_at(w.sequence_m),
+            alt_m: due_alt.get(i).copied(),
         })
         .collect();
     let (distance_m, time_s) = profile.last();
@@ -187,6 +312,7 @@ pub fn predict(
         waypoints,
         distance_m,
         time_s,
+        vertical,
     }
 }
 
@@ -195,6 +321,7 @@ mod tests {
     use super::*;
     use crate::lnav::{Arc, Leg, Point};
     use crate::route::{Piece, WaypointAhead};
+    use crate::vnav::Vnav;
 
     const START: Point = Point {
         lat: 49.0,
@@ -237,7 +364,12 @@ mod tests {
 
     #[test]
     fn a_line_in_calm_air_takes_length_over_airspeed() {
-        let p = predict(&path(vec![line(0.0, 1000.0)]), |_| 20.0, Velocity::CALM);
+        let p = predict(
+            &path(vec![line(0.0, 1000.0)]),
+            |_| 20.0,
+            Velocity::CALM,
+            None,
+        );
         assert!((p.time_s - 50.0).abs() < 1e-9);
         assert_eq!(p.distance_m, 1000.0);
     }
@@ -245,8 +377,8 @@ mod tests {
     #[test]
     fn head_and_tailwind_change_the_time() {
         let wind = Velocity::wind_from(0.0, 5.0); // from the north
-        let into = predict(&path(vec![line(0.0, 1500.0)]), |_| 20.0, wind);
-        let with = predict(&path(vec![line(180.0, 1500.0)]), |_| 20.0, wind);
+        let into = predict(&path(vec![line(0.0, 1500.0)]), |_| 20.0, wind, None);
+        let with = predict(&path(vec![line(180.0, 1500.0)]), |_| 20.0, wind, None);
         assert!((into.time_s - 100.0).abs() < 1e-6); // 15 m/s
         assert!((with.time_s - 60.0).abs() < 1e-6); // 25 m/s
     }
@@ -256,11 +388,12 @@ mod tests {
         // Slow into the wind, fast with it: time is length over speed, so the slow part weighs
         // more. Exactly: the mean of 1 / (groundspeed) round the circle.
         let radius = 100.0;
-        let calm = predict(&path(vec![circle(radius)]), |_| 20.0, Velocity::CALM);
+        let calm = predict(&path(vec![circle(radius)]), |_| 20.0, Velocity::CALM, None);
         let windy = predict(
             &path(vec![circle(radius)]),
             |_| 20.0,
             Velocity::wind_from(270.0, 8.0),
+            None,
         );
         let length = 2.0 * std::f64::consts::PI * radius;
         assert!((calm.time_s - length / 20.0).abs() < 1e-6);
@@ -288,6 +421,7 @@ mod tests {
             &path(vec![line(0.0, 400.0), second]),
             |leg| if leg == 0 { 20.0 } else { 15.0 },
             Velocity::CALM,
+            None,
         );
         assert!((p.time_s - (20.0 + 40.0)).abs() < 1e-9);
     }
@@ -301,7 +435,12 @@ mod tests {
             sequence_m: 400.0,
             abeam_m: 500.0,
         }];
-        let pred = predict(&p, |leg| if leg == 0 { 20.0 } else { 10.0 }, Velocity::CALM);
+        let pred = predict(
+            &p,
+            |leg| if leg == 0 { 20.0 } else { 10.0 },
+            Velocity::CALM,
+            None,
+        );
         let wp = pred.waypoints[0];
         assert_eq!(wp.index, 1);
         assert!((wp.sequence_s - 20.0).abs() < 1e-9);
@@ -343,9 +482,76 @@ mod tests {
         assert!((r.ratio() - 1.05).abs() < 0.003, "{}", r.ratio());
     }
 
+    /// Straight north: `legs` of the given lengths (m) to waypoints 1, 2, ..., each with its
+    /// altitude; VNAV from `start_alt_m`, at 20 m/s in calm air.
+    fn fly_straight(legs: &[(f64, f64)], start_alt_m: f64) -> Prediction {
+        let mut p = PathAhead::default();
+        let mut altitudes = vec![None];
+        let mut to_m = 0.0;
+        for (i, &(length_m, alt_m)) in legs.iter().enumerate() {
+            let mut piece = line(0.0, length_m);
+            piece.leg = i;
+            p.pieces.push(piece);
+            to_m += length_m;
+            p.waypoints.push(WaypointAhead {
+                index: i + 1,
+                sequence_m: to_m,
+                abeam_m: to_m,
+            });
+            altitudes.push(Some(alt_m));
+        }
+        let start = VerticalStart {
+            vnav: Vnav::new(altitudes, start_alt_m),
+            alt_m: start_alt_m,
+            tuning: Tuning::default(),
+        };
+        predict(&p, |_| 20.0, Velocity::CALM, Some(start))
+    }
+
+    #[test]
+    fn a_climb_too_short_is_predicted_below_the_plan() {
+        // 100 m up in 300 m (15 s at 20 m/s): at most 5 m/s, so about 70 m short.
+        let p = fly_straight(&[(300.0, 150.0), (2000.0, 150.0)], 50.0);
+        let at_wp1 = p.waypoints[0].alt_m.unwrap();
+        assert!(at_wp1 < 130.0 && at_wp1 > 100.0, "{at_wp1} m at WP1");
+        // It goes on climbing and levels off on the next leg: the top of climb.
+        let toc = p.vertical[0];
+        assert_eq!(toc.kind, VerticalKind::TopOfClimb);
+        assert!(toc.distance_m > 300.0, "{} m", toc.distance_m);
+        assert!((p.waypoints[1].alt_m.unwrap() - 150.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_descent_starts_at_the_top_of_descent_and_trails_its_path() {
+        // 100 -> 40 m at 3 m/s and 20 m/s: 400 m before the waypoint, at 1600 m.
+        let p = fly_straight(&[(500.0, 100.0), (1500.0, 40.0), (1000.0, 40.0)], 100.0);
+        let tod = p.vertical[0];
+        assert_eq!(tod.kind, VerticalKind::TopOfDescent);
+        assert!(
+            (tod.distance_m - 1600.0).abs() < 15.0,
+            "T/D at {} m",
+            tod.distance_m
+        );
+        // Following the path with a 3 s lag at 3 m/s: ~9 m high where 40 m is due, as SITL.
+        let due = p.waypoints[1].alt_m.unwrap();
+        assert!((due - 49.0).abs() < 2.0, "{due} m at WP2");
+        assert!((p.waypoints[2].alt_m.unwrap() - 40.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn altitudes_are_not_predicted_without_a_start() {
+        let p = predict(
+            &path(vec![line(0.0, 1000.0)]),
+            |_| 20.0,
+            Velocity::CALM,
+            None,
+        );
+        assert!(p.vertical.is_empty());
+    }
+
     #[test]
     fn nothing_ahead_takes_no_time() {
-        let p = predict(&PathAhead::default(), |_| 20.0, Velocity::CALM);
+        let p = predict(&PathAhead::default(), |_| 20.0, Velocity::CALM, None);
         assert_eq!(p, Prediction::default());
     }
 }
