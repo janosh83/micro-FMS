@@ -44,6 +44,9 @@ pub struct Tuning {
     /// The fastest the autopilot will sink (ArduPlane's `TECS_SINK_MAX`). A descent between
     /// waypoints that needs more arrives late: the FMS warns when it gets the plan.
     pub sink_limit_mps: f64,
+    /// The fastest the autopilot will climb (ArduPlane's `TECS_CLMB_MAX`, which should be what
+    /// the plane can do). The altitude predictions climb at it.
+    pub climb_limit_mps: f64,
     /// VNAV never commands lower than this, in meters above home, whatever the plan says.
     pub min_alt_m: f64,
 }
@@ -67,6 +70,8 @@ impl Default for Tuning {
             descent_rate_mps: 3.0,
             // ArduPlane's default TECS_SINK_MAX.
             sink_limit_mps: 5.0,
+            // ArduPlane's default TECS_CLMB_MAX.
+            climb_limit_mps: 5.0,
             min_alt_m: 30.0,
         }
     }
@@ -492,6 +497,7 @@ mod tests {
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
         sink_limit_mps: 5.0,
+        climb_limit_mps: 5.0,
         min_alt_m: 30.0,
     };
 

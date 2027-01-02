@@ -194,6 +194,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 let expected = params::Expected {
                     heading_gain: tuning.heading_gain,
                     sink_limit_mps: tuning.sink_limit_mps,
+                    climb_limit_mps: tuning.climb_limit_mps,
                     max_bank_deg: self.max_bank_deg,
                 };
                 // The FMS sends with the aircraft's own system ID.

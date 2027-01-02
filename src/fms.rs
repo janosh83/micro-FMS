@@ -314,6 +314,7 @@ mod tests {
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
         sink_limit_mps: 5.0,
+        climb_limit_mps: 5.0,
         min_alt_m: 30.0,
     };
 

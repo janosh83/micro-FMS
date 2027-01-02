@@ -85,7 +85,7 @@ fn load_settings(path: Option<&str>) -> Result<config::Settings> {
     };
     let t = &settings.tuning;
     println!(
-        "  max bank {}°, arc bank {}° (sharp {}°, teardrop {}°), lookahead {} s, GUIDED_P {}, descent {} m/s (sink limit {}), min alt {} m",
+        "  max bank {}°, arc bank {}° (sharp {}°, teardrop {}°), lookahead {} s, GUIDED_P {}, descent {} m/s (sink limit {}, climb limit {}), min alt {} m",
         settings.max_bank_deg,
         t.turn_bank_deg,
         t.sharp_turn_bank_deg,
@@ -94,6 +94,7 @@ fn load_settings(path: Option<&str>) -> Result<config::Settings> {
         t.heading_gain,
         t.descent_rate_mps,
         t.sink_limit_mps,
+        t.climb_limit_mps,
         t.min_alt_m
     );
     Ok(settings)

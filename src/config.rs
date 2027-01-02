@@ -123,6 +123,7 @@ impl Settings {
         check("tuning.heading_gain", t.heading_gain, 100.0, 50000.0);
         check("tuning.descent_rate_mps", t.descent_rate_mps, 0.5, 10.0);
         check("tuning.sink_limit_mps", t.sink_limit_mps, 0.5, 20.0);
+        check("tuning.climb_limit_mps", t.climb_limit_mps, 0.5, 20.0);
         check("tuning.min_alt_m", t.min_alt_m, 0.0, 500.0);
         if let Err(e) = self.web_address.parse::<std::net::SocketAddr>() {
             problems.push(format!(

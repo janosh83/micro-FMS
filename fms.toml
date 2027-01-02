@@ -37,5 +37,8 @@ descent_rate_mps = 3.0
 # The fastest ArduPlane will sink, m/s: its TECS_SINK_MAX. Change it here if the parameter is
 # changed on the aircraft. A plan with a descent that needs more gets a warning: it arrives late.
 sink_limit_mps = 5.0
+# The fastest ArduPlane will climb, m/s: its TECS_CLMB_MAX, which should be what the plane can
+# do. Change it here if the parameter is changed on the aircraft. The altitude predictions use it.
+climb_limit_mps = 5.0
 # VNAV never commands lower than this, meters above home, whatever the plan says.
 min_alt_m = 30.0

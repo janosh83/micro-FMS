@@ -190,8 +190,9 @@ the web address and the flight log directory. Every key is documented in the fil
 values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
 The FMS reads the file at startup, so restart it after a change.
 
-Set `heading_gain` to the aircraft's `GUIDED_P` parameter, and `sink_limit_mps` to its
-`TECS_SINK_MAX`. A plan downloaded in the air gets a `WARNING:` for each descent between waypoints
+Set `heading_gain` to the aircraft's `GUIDED_P` parameter, `sink_limit_mps` to its
+`TECS_SINK_MAX` and `climb_limit_mps` to its `TECS_CLMB_MAX` (which should be what the plane can
+climb). A plan downloaded in the air gets a `WARNING:` for each descent between waypoints
 that would need more sink than that at the current airspeed and wind: it would arrive late. Move
 the waypoints apart or change their altitudes in QGroundControl. `teardrop_bank_deg` trades a teardrop's
 size in wind against how well the plane can hold it: recheck it once the real plane's turn rate is
@@ -292,14 +293,14 @@ firmware calls `MAV_GCS_SYSID` `SYSID_MYGCS`, which is read instead.
 It checks the guided commands the same way, with a second summary line:
 
 ```
-Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, ROLL_LIMIT_DEG 65°
+Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, TECS_CLMB_MAX 5 m/s, ROLL_LIMIT_DEG 65°
 ```
 
 - `GUIDED_P` missing: the firmware was built without the guided heading and altitude commands
   (builds for boards with little flash leave them out), and the FMS cannot steer it. Use a full
   ArduPlane build. Reading the parameter tells without sending a flight command.
-- `GUIDED_P` or `TECS_SINK_MAX` different from `heading_gain` or `sink_limit_mps` in `fms.toml`:
-  set the `fms.toml` value to the aircraft's.
+- `GUIDED_P`, `TECS_SINK_MAX` or `TECS_CLMB_MAX` different from `heading_gain`,
+  `sink_limit_mps` or `climb_limit_mps` in `fms.toml`: set the `fms.toml` value to the aircraft's.
 - `ROLL_LIMIT_DEG` below `max_bank_deg`: ArduPlane will bank less than the FMS plans for.
 
 And the airspeeds, with a third line (SITL's values):

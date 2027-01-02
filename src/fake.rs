@@ -172,6 +172,7 @@ fn safe_params() -> params::Params {
         guided: params::Guided {
             guided_p: params::Lookup::Value(5000.0),
             sink_max_mps: Some(5.0),
+            climb_max_mps: Some(5.0),
             roll_limit_deg: Some(45.0),
         },
         airspeed: params::Airspeed {

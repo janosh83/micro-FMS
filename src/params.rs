@@ -18,7 +18,8 @@
 //!   heading, altitude and speed commands (`AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED`). Builds for
 //!   boards with little flash leave them out (`minimize_common.inc`), and then the commands are
 //!   answered `UNSUPPORTED`. Reading `GUIDED_P` tells without sending a flight command.
-//! - `TECS_SINK_MAX` is the fastest ArduPlane sinks, `ROLL_LIMIT_DEG` caps the bank the FMS asks.
+//! - `TECS_SINK_MAX` and `TECS_CLMB_MAX` (abbreviated: names have at most 16 characters) are
+//!   the fastest ArduPlane sinks and climbs; `ROLL_LIMIT_DEG` caps the bank the FMS asks.
 //! - `AIRSPEED_CRUISE` is flown where the mission sets no speed; `MAV_CMD_GUIDED_CHANGE_SPEED`
 //!   fails outside `AIRSPEED_MIN`..`AIRSPEED_MAX`, and the plane keeps its speed. Before 4.5
 //!   they were `TRIM_ARSPD_CM` (in cm/s), `ARSPD_FBW_MIN` and `ARSPD_FBW_MAX`.
@@ -46,6 +47,7 @@ pub struct Guided {
     /// Whether it is missing or only not answered matters here: see `Lookup`.
     pub guided_p: Lookup,
     pub sink_max_mps: Option<f32>,
+    pub climb_max_mps: Option<f32>,
     pub roll_limit_deg: Option<f32>,
 }
 
@@ -93,6 +95,8 @@ pub struct Expected {
     pub heading_gain: f64,
     /// `sink_limit_mps`, for `TECS_SINK_MAX`.
     pub sink_limit_mps: f64,
+    /// `climb_limit_mps`, for `TECS_CLMB_MAX`.
+    pub climb_limit_mps: f64,
     /// `max_bank_deg`, at most `ROLL_LIMIT_DEG`.
     pub max_bank_deg: f64,
 }
@@ -158,6 +162,7 @@ pub fn read(
     let guided = Guided {
         guided_p: lookup(&["GUIDED_P"])?,
         sink_max_mps: lookup(&["TECS_SINK_MAX"])?.value(),
+        climb_max_mps: lookup(&["TECS_CLMB_MAX"])?.value(),
         roll_limit_deg: lookup(&["ROLL_LIMIT_DEG"])?.value(),
     };
     // `match` on the `Option`: the old name only if the new one is not there, as its unit
@@ -303,6 +308,15 @@ pub fn check_guided(g: &Guided, expected: &Expected) -> Check {
             expected.sink_limit_mps
         ));
     }
+    if let Some(climb) = g.climb_max_mps
+        && differs(climb, expected.climb_limit_mps)
+    {
+        warnings.push(format!(
+            "TECS_CLMB_MAX = {climb} but climb_limit_mps = {} in fms.toml: climbs are predicted \
+             wrongly. Set climb_limit_mps = {climb}.",
+            expected.climb_limit_mps
+        ));
+    }
     if let Some(roll) = g.roll_limit_deg
         && f64::from(roll) < expected.max_bank_deg
     {
@@ -315,13 +329,14 @@ pub fn check_guided(g: &Guided, expected: &Expected) -> Check {
     let number =
         |v: Option<f32>, unit: &str| v.map_or("not read".to_string(), |v| format!("{v}{unit}"));
     let summary = format!(
-        "Guided commands: {}, TECS_SINK_MAX {}, ROLL_LIMIT_DEG {}",
+        "Guided commands: {}, TECS_SINK_MAX {}, TECS_CLMB_MAX {}, ROLL_LIMIT_DEG {}",
         match g.guided_p {
             Lookup::Value(p) => format!("present (GUIDED_P {p})"),
             Lookup::Missing => "missing (no GUIDED_P)".to_string(),
             Lookup::NoAnswer => "not checked (GUIDED_P not answered)".to_string(),
         },
         number(g.sink_max_mps, " m/s"),
+        number(g.climb_max_mps, " m/s"),
         number(g.roll_limit_deg, "°"),
     );
     Check { summary, warnings }
@@ -472,6 +487,7 @@ mod tests {
     const EXPECTED: Expected = Expected {
         heading_gain: 5000.0,
         sink_limit_mps: 5.0,
+        climb_limit_mps: 5.0,
         max_bank_deg: 30.0,
     };
 
@@ -479,6 +495,7 @@ mod tests {
     const DEFAULTS: Guided = Guided {
         guided_p: Lookup::Value(5000.0),
         sink_max_mps: Some(5.0),
+        climb_max_mps: Some(5.0),
         roll_limit_deg: Some(45.0),
     };
 
@@ -488,7 +505,8 @@ mod tests {
         assert_eq!(check.warnings, Vec::<String>::new());
         assert_eq!(
             check.summary,
-            "Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, ROLL_LIMIT_DEG 45°"
+            "Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, TECS_CLMB_MAX 5 m/s, \
+             ROLL_LIMIT_DEG 45°"
         );
     }
 
@@ -520,13 +538,15 @@ mod tests {
         let g = Guided {
             guided_p: Lookup::Value(4000.0),
             sink_max_mps: Some(4.2),
+            climb_max_mps: Some(3.5),
             roll_limit_deg: Some(25.0),
         };
         let warnings = check_guided(&g, &EXPECTED).warnings;
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert!(warnings[0].ends_with("Set heading_gain = 4000."));
         assert!(warnings[1].ends_with("Set sink_limit_mps = 4.2."));
-        assert!(warnings[2].starts_with("ROLL_LIMIT_DEG = 25 is below"));
+        assert!(warnings[2].ends_with("Set climb_limit_mps = 3.5."));
+        assert!(warnings[3].starts_with("ROLL_LIMIT_DEG = 25 is below"));
     }
 
     /// ArduPlane 4.7.3's SITL plane, as read from it (`fms-0031.tlog`).
