@@ -504,3 +504,14 @@ Then on the real Pi (Pi OS trixie, systemd 257), connected to SITL on the Mac th
 | Flying in GUIDED | 0.4% CPU, 3.8 MB memory |
 | `pkill -9 fms` in GUIDED on leg 4 | Restarted 2 s later, first command 3.1 s after the kill; route from waypoint 1 again ("left turn 136°") |
 | `sudo reboot` | Pi up at 17:02:06, FMS started 17:02:15; no tunnel yet, so "Connection refused" and a restart every 2 s (8 times) until it came back: aircraft found 17:02:34. So also when the flight controller powers up after the Pi |
+
+Connection retry (the FMS no longer exits when a connection will not open, which made the
+service restart it every 2 s with a startup in the journal each time):
+
+| Case | Result |
+|---|---|
+| `tcput:127.0.0.1:5760` (typo) | "address tcput:...: Protocol unsupported", exit 2 |
+| `serial:/dev/tty.nothing:57600` | One line in 7 s: "Cannot connect: No such file or directory. Trying again every 2 s" |
+| SITL stopped, started 9 s later | "Cannot connect: Connection refused (os error 61) ...", then "Connected", aircraft found; one flight log, opened once connected |
+| Real Pi, tunnel closed, 9 s | One "Cannot connect" line, instead of four restarts |
+

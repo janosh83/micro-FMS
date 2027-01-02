@@ -76,8 +76,9 @@ plane: keep its expected values in step when SITL or simulator results change.
 - Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near,
   not exactly, 0,0.
 - `main` prints errors with `Display` (a `main` returning `Result` would print `Debug`).
-  Exit code 2 (`SETTINGS_ERROR`) for a command line or `fms.toml` that cannot be used, 1 for
-  the rest: the systemd service restarts on anything but 2 (`RestartPreventExitStatus`).
+  Exit code 2 (`SETTINGS_ERROR`) for a command line, address or `fms.toml` that cannot be used,
+  1 for the rest: the systemd service restarts on anything but 2 (`RestartPreventExitStatus`).
+  A connection that will not open is retried inside the FMS, not by restarting it.
 
 ## Formulas
 
@@ -136,6 +137,9 @@ Candidates next:
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
 - Resume the route after a restart (the service restarts a crashed FMS in 2 s, which then flies
   back to waypoint 1): e.g. from the leg the aircraft is on, or saved progress.
+- Reconnect after the link ends, inside the FMS (`fly`'s threads surviving a new connection),
+  instead of exiting for the service to restart: the route's progress would be kept. Opening a
+  connection is already retried (`link::open_with_retry`).
 - More phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe

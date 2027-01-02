@@ -8,8 +8,8 @@
 #
 # The binary goes to ~/fms/fms on the Pi. fms.toml and fms.env (the connection, for the
 # service) are copied only if the Pi has none, so what was edited at the field is kept;
-# --config replaces fms.toml. If the service is running, it is restarted with the new binary;
-# otherwise restart the FMS by hand: a running FMS keeps the old binary.
+# --config replaces fms.toml. If the service is running, the FMS is stopped and the service
+# starts the new binary; otherwise restart the FMS by hand: a running FMS keeps the old binary.
 set -eu
 
 host=fms
@@ -80,8 +80,10 @@ if [ "$service" = yes ]; then
     echo "Its console: ssh $host journalctl -u fms -f"
     exit 0
 elif ssh "$host" 'systemctl is-active --quiet fms'; then
-    ssh -t "$host" 'sudo systemctl restart fms'
-    echo "== Done: service restarted with the new binary"
+    # Stopping it is enough: the service (Restart=always) starts it again 2 s later, with the
+    # new binary. It runs as the Pi's user, so this needs no sudo, and no password.
+    ssh "$host" 'pkill -x fms'
+    echo "== Done: the service starts the new binary in 2 s"
     exit 0
 fi
 

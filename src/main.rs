@@ -208,6 +208,12 @@ fn setup() -> Result<Setup> {
     if !address.starts_with(REPLAY_PREFIX) && speed != 1.0 {
         return Err("--speed is only for a replay (replay:FILE)".into());
     }
+    // An address that cannot be parsed is a mistake, not a connection that may come: checked
+    // here, so it stops the FMS (exit 2) instead of being tried again and again.
+    if !address.starts_with(REPLAY_PREFIX) {
+        mavlink::ConnectionAddress::parse_address(&address)
+            .map_err(|e| format!("address {address}: {e}"))?;
+    }
     let settings = load_settings(args.next().as_deref())?;
     Ok(Setup {
         address,
@@ -256,12 +262,19 @@ fn run(setup: Setup) -> Result<()> {
         }
         result
     } else {
-        let connection = tlog::Logged::new(
-            mavlink::connect::<MavMessage>(&address)?,
-            start_log(&settings.log_dir),
+        println!("Connecting to {address}");
+        let clock = Clock::real();
+        // Tried until it opens: a serial port opens whether or not the board is on, but one
+        // not there yet (UART not enabled) or a TCP server not listening fails.
+        let opened = link::open_with_retry(
+            || mavlink::connect::<MavMessage>(&address),
+            || thread::sleep(clock.real_time(link::CONNECT_RETRY)),
+            |note| println!("{note}"),
         );
+        // The log only once connected: no empty logs while it waits.
+        let connection = tlog::Logged::new(opened, start_log(&settings.log_dir));
         println!("Waiting for aircraft on {address}");
-        fly(&connection, settings, web_tx, Clock::real())
+        fly(&connection, settings, web_tx, clock)
     }
 }
 

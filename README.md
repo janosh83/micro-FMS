@@ -299,8 +299,9 @@ docker compose run --rm pi bash
 
 `deploy.sh` copies `fms.toml` only if the Pi has none (tuning edited at the field is kept), or
 when given `--config`; the same for `fms.env` (below), without a way to replace it. If the FMS
-runs as a service, it restarts it with the new binary; otherwise restart the FMS by hand. Not
-with the plane in the air: a restart starts the route again (see "Service").
+runs as a service, it stops it, and the service starts the new binary 2 s later (no sudo
+needed); otherwise restart the FMS by hand. Not with the plane in the air: a restart starts the
+route again (see "Service").
 
 #### Service
 
@@ -309,12 +310,16 @@ starts at boot, with no one logged in:
 
 - It connects to `FMS_ADDRESS` in `~/fms/fms.env` (`serial:/dev/serial0:921600` to begin with:
   set the flight controller's port baud rate), with `~/fms/fms.toml`, logging to `~/fms/logs`.
+- A connection that cannot be opened (the UART not enabled yet, a TCP server not listening) is
+  tried again every 2 s by the FMS itself, which says so once: `Cannot connect: Connection
+  refused (os error 111). Trying again every 2 s`, then `Connected`. A serial port opens whether
+  or not the board is powered, so with the board wired it just waits for its heartbeats.
 - A crash or a lost link: it starts again 2 s later, without ever giving up. It never changes
   the flight mode, so it takes over only if the pilot has GUIDED selected, and then it starts
   the route again from waypoint 1 (SITL: killed on leg 4, back in command 2 s later, turning
   back to waypoint 1). The plane flies its last heading in between.
-- A command line or `fms.toml` that cannot be used (exit code 2) stops it for good: wrong
-  settings must never fly. `systemctl status fms` then says "failed"; fix the file and
+- A command line, an address (e.g. `tcput:...`) or `fms.toml` that cannot be used (exit code 2)
+  stops it for good: wrong settings must never fly. `systemctl status fms` then says "failed"; fix the file and
   `sudo systemctl restart fms`.
 
 ```sh
