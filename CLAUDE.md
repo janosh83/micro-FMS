@@ -36,7 +36,9 @@ results. Add new test results there, not here.
   everything sent or received through it is logged, so new code needs nothing extra. Logging
   never stops the FMS: a failed write ends the log only. `replay:FILE` as the address swaps in
   `replay::Replay`, which plays a log back; `fly` in `main.rs` is generic over both.
-  The FMS's own messages (component 191, `link::FMS_COMPONENT`) are skipped on replay.
+  The FMS's own messages (component 191, `link::FMS_COMPONENT`) are skipped on replay, but its
+  course and altitude commands are kept and compared with the replay's (`compare.rs`, pure logic).
+  At 1× the comparison is exact; faster, a tick may see the next 10 Hz position (~1° in turns).
 - Time comes from `clock::Clock` (real time, or N× for `--speed` in a replay), never from
   `Instant::now()` directly. `Control::handle` and `tick` take `now` as an argument. Durations are
   in clock time; convert with `clock.real_time()` only for actual waiting (`recv_timeout`, sleep).
@@ -91,8 +93,7 @@ results. Add new test results there, not here.
 Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threads, web CDU).
 Candidates next:
 
-- Comparing a replay's commands with the original's (the replay itself runs up to 100× now).
-  Fully deterministic replay would need the threads to run in lockstep on log time.
+- Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
 - Simulator (`sim.rs`, test-only, drives `Fms` directly): more cases (descents), and later
   `Control` through a fake connection.

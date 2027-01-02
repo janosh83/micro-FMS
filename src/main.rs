@@ -19,6 +19,7 @@
 //! channels: each value sent is moved to the receiving thread, so no data is shared.
 
 mod clock;
+mod compare;
 mod config;
 mod control;
 mod fms;
@@ -199,6 +200,15 @@ fn run() -> Result<()> {
         // The end of the log ends the FMS like a lost link, but that is how a replay finishes.
         if replay.finished() {
             println!("Replay finished: end of {path}");
+        }
+        print!("{}", replay.comparison());
+        if speed != 1.0 {
+            println!(
+                "  At {speed}x a tick may use the next position (they come at 10 Hz): in turns that \
+                 differs by up to about 1°. Replay at 1x for an exact comparison."
+            );
+        }
+        if replay.finished() {
             return Ok(());
         }
         result

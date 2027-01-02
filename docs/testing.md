@@ -260,3 +260,18 @@ Flown in SITL, 2027-01-01 (`fms-0018.tlog`), same mission, 8 m/s from 300°, `te
 The bad corners trail by about half as much as at 25°, and the teardrops are 35-55 m larger. The
 simulator's prediction was within 9 m; it puts the teardrops ~45 m closer to the waypoint than SITL.
 
+## Replay against the original commands
+
+2027-01-02. The replay compares its course and altitude commands with the original FMS's in the
+log (`src/compare.rs`). Unchanged code:
+
+| Log | Speed | Course: same / differ (max) | Altitude: same / differ | Missing / extra |
+|-----|-------|-----------------------------|-------------------------|-----------------|
+| fms-0003 | 1x | 179 / 0 | 179 / 0 | 0 / 0 |
+| fms-0011 | 1x | 123 / 0 | 123 / 0 | 0 / 0 |
+| fms-0018 (teardrops, wind) | 10x | 938 / 23 (0.9°) | 961 / 0 | 0 / 0 |
+| fms-0018 | 50x | 948 / 13 (0.9°) | 961 / 0 | 0 / 0 |
+
+At 1x exact. Faster, the differences are all in turns: a tick used the position report before or
+after the original's (10 Hz), about 5°/s × 0.1 s. (`fms-0007` has no commands: not in GUIDED.)
+

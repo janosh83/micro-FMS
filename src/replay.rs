@@ -4,13 +4,15 @@
 //! a recorded flight, in real time or faster (`--speed`), so a code or tuning change can be tried
 //! on the same flight. At a higher speed the whole FMS runs on a faster clock (`clock.rs`).
 //! What the replaying FMS sends goes nowhere. The original FMS's own messages in the log (component
-//! 191) are left out, so the replay sees only the aircraft.
+//! 191) are left out, so the replay sees only the aircraft. Its course and altitude commands are
+//! kept, though, to compare with the replay's (`compare.rs`, `Replay::comparison`).
 //!
 //! The replay is only as faithful as the aircraft's messages: the aircraft does not react to what
 //! the replay commands. Mission downloads work because the recorded replies come back at the moments
 //! the original FMS asked for them, which is when the replay asks too.
 
 use crate::clock::Clock;
+use crate::compare::{Command, Comparison};
 use crate::link::FMS_COMPONENT;
 use crate::tlog;
 use mavlink::dialects::ardupilotmega::MavMessage;
@@ -19,7 +21,7 @@ use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkReader, Mavlin
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,13 @@ pub struct Replay {
     /// Set when the log has been played to its end. An atomic needs no lock for one flag; the
     /// thread that ends the replay sets it, `main` reads it after all threads are done.
     finished: AtomicBool,
+    /// Log time of the last message played, when the replay sends; and of the first, for the
+    /// report. 0 before the first.
+    now_us: AtomicU64,
+    start_us: AtomicU64,
+    /// A lock of its own, apart from `state`: the receiving thread holds `state` while it waits
+    /// for the next message, and the sending threads must not wait for that.
+    comparison: Mutex<Comparison>,
 }
 
 struct State {
@@ -58,7 +67,19 @@ impl Replay {
                 pacer: Pacer::new(clock),
             }),
             finished: AtomicBool::new(false),
+            now_us: AtomicU64::new(0),
+            start_us: AtomicU64::new(0),
+            comparison: Mutex::new(Comparison::default()),
         })
+    }
+
+    /// The replay's commands against the original's, as text.
+    pub fn comparison(&self) -> String {
+        let comparison = self
+            .comparison
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        comparison.report(self.start_us.load(Ordering::Relaxed))
     }
 
     /// Whether the replay ended because the log did, rather than on an error.
@@ -78,14 +99,32 @@ impl Replay {
                     "end of the flight log",
                 )));
             };
+            // `compare_exchange` sets it only if it is still 0: the first record's time.
+            let _ =
+                self.start_us
+                    .compare_exchange(0, time_us, Ordering::Relaxed, Ordering::Relaxed);
             match tlog::parse(&frame) {
-                Ok((header, _)) if header.component_id == FMS_COMPONENT => continue,
+                Ok((header, message)) if header.component_id == FMS_COMPONENT => {
+                    if let Some(command) = Command::from_message(time_us, &message) {
+                        self.lock_comparison().original(command);
+                    }
+                    continue;
+                }
                 // Frames that do not parse are passed on: `recv` skips them, `recv_raw` may want them.
                 _ => {}
             }
             state.pacer.wait_until(time_us);
+            self.now_us.store(time_us, Ordering::Relaxed);
             return Ok(frame);
         }
+    }
+}
+
+impl Replay {
+    fn lock_comparison(&self) -> std::sync::MutexGuard<'_, Comparison> {
+        self.comparison
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -138,8 +177,14 @@ impl MavConnection<MavMessage> for Replay {
         self.recv()
     }
 
-    /// Goes nowhere. The size is what it would have been, as a real connection reports.
+    /// Goes nowhere, but a course or altitude command is kept for the comparison, at the log
+    /// time of the last message played. The size is what it would have been, as a real
+    /// connection reports.
     fn send(&self, header: &MavHeader, data: &MavMessage) -> Result<usize, MessageWriteError> {
+        let now_us = self.now_us.load(Ordering::Relaxed);
+        if let Some(command) = Command::from_message(now_us, data) {
+            self.lock_comparison().replayed(command);
+        }
         mavlink::write_v2_msg(&mut io::sink(), *header, data)
     }
 

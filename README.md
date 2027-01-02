@@ -96,10 +96,24 @@ cargo run -- replay:logs/fms-0003.tlog --speed 10   # ten times as fast
 This plays a flight log back through the whole FMS (control loop, mission downloads, web CDU) in
 real time, instead of connecting to an aircraft. `--speed N` (above 0, at most 100) runs the whole
 FMS on a clock N times as fast: ticks, position age, mission timeouts and the replay's pace
-together. Up to 10x the decisions matched real time exactly; at 50x one tick in 179 saw a
-position 0.1 s earlier. Change the code or `fms.toml` and replay the same
-flight to see what the FMS would have decided. The replaying FMS's commands go nowhere, the
-original FMS's messages in the log are left out, and no new log is written. The aircraft in the log
+together. Change the code or `fms.toml` and replay the same flight to see what the FMS would have
+decided. The replaying FMS's commands go nowhere, the original FMS's messages in the log are left
+out, and no new log is written.
+
+At the end the replay compares its course and altitude commands with the original FMS's in the
+log, pairing each with the one sent within 0.25 s of log time:
+
+```
+Commands, replay against the original:
+  course   961 original, 961 replayed: 938 the same, 23 differ (at most 0.9°), 0 only in the original, 0 only in the replay
+  altitude 961 original, 961 replayed: 961 the same, 0 differ (at most 0.0 m), 0 only in the original, 0 only in the replay
+  First 10 of 23 differences:
+     233.8 s  course   247.3° at 5.66 m/s² -> 247.8° at 5.66 m/s²
+```
+
+"The same" means within 0.5° or 0.5 m, with the same bank limit (as m/s²). At 1x an unchanged FMS
+commands exactly what it did in flight. Faster, a tick may use the next position (they come at
+10 Hz), so in turns a few courses differ by up to about 1°: that log, at 10x. The aircraft in the log
 doesn't react to the replay's commands, so a replay shows the decisions, not their effect. Logs
 from QGroundControl or MAVProxy can be replayed too.
 
@@ -120,6 +134,7 @@ from QGroundControl or MAVProxy can be replayed too.
 | `src/link.rs` | MAVLink receive with timeout handling, request/reply with retries |
 | `src/tlog.rs` | Flight log: a connection wrapper that writes every message to a `.tlog` file, and a reader |
 | `src/replay.rs` | A connection that plays a `.tlog` back at the clock's pace |
+| `src/compare.rs` | Comparing a replay's commands with the original flight's |
 | `src/clock.rs` | The FMS's clock: real time, or faster for a replay |
 | `src/sim.rs` | Closed-loop simulator for tests: a simple plane flying the FMS's commands |
 | `src/web.rs`, `src/cdu.html` | Web CDU |
