@@ -114,6 +114,13 @@ Startup check of the failsafe settings (`params.rs`), SITL:
   gave "Failsafe: long action 1 (RTL), ..." on entering GUIDED. An unchanged result is not noted
   again (replay of an old log: one warning).
 
+Guided commands check, 2027-01-02, SITL: "Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX
+5 m/s, ROLL_LIMIT_DEG 65°" at startup, no warning. With `heading_gain` 4000, `sink_limit_mps` 4 and
+`max_bank_deg` 50 in the settings: warnings for `GUIDED_P` and `TECS_SINK_MAX` (50° is within 65°).
+A log from before the check (`fms-0018`) replays with "not checked (GUIDED_P not answered)", not
+"missing". Firmware without the commands was not tried; ArduPlane's source answers them
+`UNSUPPORTED` and has no `GUIDED_` parameters then.
+
 ## Teardrops in SITL
 
 2027-01-01, commit f70ab8e (branch `reversals`). A route from home along the runway heading (120°):

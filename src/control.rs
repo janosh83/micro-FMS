@@ -37,8 +37,8 @@ pub enum Event {
     Message(MavHeader, MavMessage),
     /// A mission download finished.
     Mission(std::result::Result<Plan, String>),
-    /// The failsafe settings were read.
-    Failsafe(std::result::Result<params::Failsafe, String>),
+    /// ArduPilot's settings were read (failsafe and guided commands).
+    Params(std::result::Result<params::Params, String>),
     /// Receiving failed for good; the FMS stops.
     LinkLost(String),
 }
@@ -47,7 +47,7 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Request {
     Mission,
-    Failsafe,
+    Params,
 }
 
 /// Below this airspeed the aircraft is taken to be on the ground: too slow to check descents with.
@@ -60,7 +60,7 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     me: MavHeader,
     target_system: u8,
     max_bank_deg: f64,
-    /// Asks the request thread for a mission download or the failsafe settings.
+    /// Asks the request thread for a mission download or ArduPilot's settings.
     requests: Sender<Request>,
     /// The web CDU's copy of the state; only the latest one is kept.
     web: watch::Sender<Snapshot>,
@@ -78,8 +78,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     log: VecDeque<web::LogEntry>,
     /// Number of the next event, so the page can tell new ones from ones it has shown.
     next_seq: u64,
-    /// The last failsafe check's result, so an unchanged one is not noted again.
-    last_failsafe: Option<std::result::Result<params::Failsafe, String>>,
+    /// The last parameter check's result, so an unchanged one is not noted again.
+    last_params: Option<std::result::Result<params::Params, String>>,
 }
 
 impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
@@ -108,7 +108,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             position_lost: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
             next_seq: 0,
-            last_failsafe: None,
+            last_params: None,
         }
     }
 
@@ -140,7 +140,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Event::Message(header, message) => self.on_message(header, message, now),
             Event::Mission(Ok(plan)) => self.on_plan(plan, now),
             Event::Mission(Err(e)) => self.note(format!("Mission download failed: {e}")),
-            Event::Failsafe(result) => self.on_failsafe(result),
+            Event::Params(result) => self.on_params(result),
             Event::LinkLost(e) => return Err(format!("link to the aircraft lost: {e}").into()),
         }
         Ok(())
@@ -151,9 +151,9 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         self.request(Request::Mission);
     }
 
-    /// Asks the request thread to read the failsafe settings, answered by an `Event` too.
-    pub fn request_failsafe_check(&mut self) {
-        self.request(Request::Failsafe);
+    /// Asks the request thread to read ArduPilot's settings, answered by an `Event` too.
+    pub fn request_params_check(&mut self) {
+        self.request(Request::Params);
     }
 
     fn request(&mut self, request: Request) {
@@ -164,27 +164,39 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
-    /// The failsafe check's result, noted unless it is the same as last time. The FMS only
+    /// The parameter check's result, noted unless it is the same as last time. The FMS only
     /// warns; flying with the settings is the pilot's call.
-    fn on_failsafe(&mut self, result: std::result::Result<params::Failsafe, String>) {
+    fn on_params(&mut self, result: std::result::Result<params::Params, String>) {
         // `as_ref` compares without moving `result`: `Option<&T>` against `Option<&T>`.
-        if self.last_failsafe.as_ref() == Some(&result) {
+        if self.last_params.as_ref() == Some(&result) {
             return;
         }
         match &result {
-            Ok(failsafe) => {
+            Ok(p) => {
+                let tuning = self.fms.tuning();
+                let expected = params::Expected {
+                    heading_gain: tuning.heading_gain,
+                    sink_limit_mps: tuning.sink_limit_mps,
+                    max_bank_deg: self.max_bank_deg,
+                };
                 // The FMS sends with the aircraft's own system ID.
-                let check = params::check(failsafe, self.target_system);
-                self.note(check.summary);
-                for warning in check.warnings {
-                    self.note(format!("WARNING: {warning}"));
+                let checks = [
+                    params::check(&p.failsafe, self.target_system),
+                    params::check_guided(&p.guided, &expected),
+                ];
+                for check in checks {
+                    self.note(check.summary);
+                    for warning in check.warnings {
+                        self.note(format!("WARNING: {warning}"));
+                    }
                 }
             }
             Err(e) => self.note(format!(
-                "WARNING: failsafe settings not checked, could not read them: {e}"
+                "WARNING: ArduPilot's settings not checked (failsafe, guided commands), could not \
+                 read them: {e}"
             )),
         }
-        self.last_failsafe = Some(result);
+        self.last_params = Some(result);
     }
 
     fn on_message(&mut self, header: MavHeader, message: MavMessage, now: Instant) {
@@ -203,11 +215,11 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 self.note("GUIDED: FMS is steering");
                 // Steer at once with the plan we have: the mode change cleared ArduPlane's
                 // targets. The pilot may have uploaded a new plan meanwhile, so fetch it too;
-                // if it differs, `on_plan` switches to it. The failsafe settings may have
+                // if it differs, `on_plan` switches to it. ArduPilot's settings may have
                 // changed as well: checked again, noted if they did.
                 self.engage(now);
                 self.request_download();
-                self.request_failsafe_check();
+                self.request_params_check();
             }
             MavMessage::COMMAND_ACK(ack)
                 if matches!(

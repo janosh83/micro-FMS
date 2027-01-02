@@ -31,11 +31,9 @@ Plane on the ground, propeller off or motor disarmed. Pi wired to a TELEM port.
 |-------|----------|--------|
 | `SERIALx_PROTOCOL = 2` on the Pi's port | FMS prints "Aircraft found" and the GPS fix | |
 | Failsafe check at startup | No `WARNING:` lines: `FS_LONG_ACTN = 1`, `THR_FAILSAFE = 1`, `MAV_GCS_SYSID` not covering 1 | |
-| `GUIDED_P` on the board | Equals `heading_gain` in `fms.toml` (default 5000) | |
-| `TECS_SINK_MAX` on the board | Equals `sink_limit_mps` in `fms.toml` (default 5) | |
-| `ROLL_LIMIT_DEG` on the board | At least `max_bank_deg` in `fms.toml` (30) | |
+| Guided commands check at startup | "Guided commands: present (GUIDED_P ...)" and no `WARNING:`: the firmware has the commands, and `GUIDED_P`, `TECS_SINK_MAX` match `heading_gain`, `sink_limit_mps`, `ROLL_LIMIT_DEG` is at least `max_bank_deg` | |
 | Plan uploaded from QGroundControl, GUIDED selected on the ground | "Mission: N route waypoints, altitudes ..." as planned; "Descents not checked ...: not flying yet" if it descends | |
-| Guided commands accepted (GUIDED on the ground, GPS fix) | No "... refused" note. A board with little flash may lack `GUIDED_CHANGE_HEADING` / `_ALTITUDE`: then the FMS cannot fly it | |
+| Guided commands accepted (GUIDED on the ground, GPS fix) | No "... refused" note | |
 | Switch out of GUIDED | "Not GUIDED: FMS only watches", commands stop | |
 | Flight log | A new `logs/fms-NNNN.tlog`, replays on the Mac with "No differences" at 1x | |
 | Pi power | Pi on its own 5 V regulator; no brown-out with servos moving | |

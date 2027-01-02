@@ -1,5 +1,7 @@
-//! Startup check of ArduPilot's failsafe settings: the FMS warns about settings that would leave
-//! the plane following it after a lost RC link or ground station. It only warns: the pilot decides.
+//! Startup check of ArduPilot's settings. The FMS warns about failsafe settings that would leave
+//! the plane following it after a lost RC link or ground station, about firmware without the
+//! guided commands it flies with, and about `fms.toml` values that should mirror a parameter but
+//! differ. It only warns: the pilot decides.
 //!
 //! The MAVLink parameter protocol, one parameter at a time:
 //!   FMS -> PARAM_REQUEST_READ(name)      ArduPilot -> PARAM_VALUE(name, value)
@@ -12,6 +14,11 @@
 //! - The GCS failsafe counts heartbeats only from system IDs `MAV_GCS_SYSID`..`MAV_GCS_SYSID_HI`
 //!   (just `MAV_GCS_SYSID` if `_HI` is lower). Before 4.7 the parameter was `SYSID_MYGCS`.
 //! - `FS_GCS_ENABL` 0 = no GCS failsafe, 3 = in AUTO only.
+//! - The `GUIDED_` parameters (`GUIDED_P`, ...) exist only in firmware built with the guided
+//!   heading, altitude and speed commands (`AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED`). Builds for
+//!   boards with little flash leave them out (`minimize_common.inc`), and then the commands are
+//!   answered `UNSUPPORTED`. Reading `GUIDED_P` tells without sending a flight command.
+//! - `TECS_SINK_MAX` is the fastest ArduPlane sinks, `ROLL_LIMIT_DEG` caps the bank the FMS asks.
 
 use crate::clock::Clock;
 use crate::link::{Result, exchange};
@@ -29,6 +36,55 @@ pub struct Failsafe {
     pub gcs_sysid_high: Option<i32>,
 }
 
+/// The parameters behind the guided commands; `None` where missing or not answered. Kept as the
+/// `f32` the aircraft sends, so they print as it has them (4.2, not 4.199999809265137).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Guided {
+    /// Whether it is missing or only not answered matters here: see `Lookup`.
+    pub guided_p: Lookup,
+    pub sink_max_mps: Option<f32>,
+    pub roll_limit_deg: Option<f32>,
+}
+
+/// How a parameter request went.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum Lookup {
+    Value(f32),
+    /// ArduPilot said it has no such parameter (`PARAM_ERROR`).
+    Missing,
+    /// No reply: firmware before 4.7 does this for a missing parameter, but so would a log
+    /// replayed from before the FMS asked for it.
+    #[default]
+    NoAnswer,
+}
+
+impl Lookup {
+    pub fn value(self) -> Option<f32> {
+        match self {
+            Lookup::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Everything read at startup and on each switch into GUIDED.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Params {
+    pub failsafe: Failsafe,
+    pub guided: Guided,
+}
+
+/// The `fms.toml` values that mirror a parameter, to compare with it.
+#[derive(Debug, Clone, Copy)]
+pub struct Expected {
+    /// `heading_gain`, for `GUIDED_P`.
+    pub heading_gain: f64,
+    /// `sink_limit_mps`, for `TECS_SINK_MAX`.
+    pub sink_limit_mps: f64,
+    /// `max_bank_deg`, at most `ROLL_LIMIT_DEG`.
+    pub max_bank_deg: f64,
+}
+
 /// What `check` found: one line to show always, and the warnings.
 #[derive(Debug, PartialEq)]
 pub struct Check {
@@ -44,41 +100,58 @@ pub fn is_reply(message: &MavMessage) -> bool {
     )
 }
 
-/// Reads the failsafe settings. An error only if the aircraft answered none of the requests.
+/// Reads the settings. An error only if the aircraft answered none of the requests.
 pub fn read(
     connection: &impl MavConnection<MavMessage>,
     replies: &Receiver<MavMessage>,
     me: &MavHeader,
     target_system: u8,
     clock: Clock,
-) -> Result<Failsafe> {
+) -> Result<Params> {
     // Replies left over from earlier requests, or ArduPilot announcing a parameter that a ground
     // station set, would be taken for answers.
     while replies.try_recv().is_ok() {}
     let mut answered = false;
     // A closure that changes `answered` must be `mut`; `?` inside it returns from the closure.
-    let mut get = |names: &[&str]| -> Result<Option<i32>> {
+    // The first of `names` the aircraft has.
+    let mut lookup = |names: &[&str]| -> Result<Lookup> {
+        let mut result = Lookup::NoAnswer;
         for name in names {
-            if let Some(reply) = read_one(connection, replies, me, target_system, clock, name)? {
-                answered = true;
-                if let Some(value) = reply {
-                    return Ok(Some(value.round() as i32));
+            match read_one(connection, replies, me, target_system, clock, name)? {
+                Some(Some(value)) => {
+                    answered = true;
+                    return Ok(Lookup::Value(value));
                 }
+                Some(None) => {
+                    answered = true;
+                    result = Lookup::Missing;
+                }
+                None => {}
             }
         }
-        Ok(None)
+        Ok(result)
+    };
+    // The failsafe settings are small integers. `Option::map` applies a function inside `Some`,
+    // like a Python `None if v is None else round(v)`.
+    let mut int = |names: &[&str]| -> Result<Option<i32>> {
+        Ok(lookup(names)?.value().map(|v| v.round() as i32))
     };
     let failsafe = Failsafe {
-        long_action: get(&["FS_LONG_ACTN"])?,
-        gcs_enable: get(&["FS_GCS_ENABL"])?,
-        rc_failsafe: get(&["THR_FAILSAFE"])?,
-        gcs_sysid: get(&["MAV_GCS_SYSID", "SYSID_MYGCS"])?,
-        gcs_sysid_high: get(&["MAV_GCS_SYSID_HI"])?,
+        long_action: int(&["FS_LONG_ACTN"])?,
+        gcs_enable: int(&["FS_GCS_ENABL"])?,
+        rc_failsafe: int(&["THR_FAILSAFE"])?,
+        gcs_sysid: int(&["MAV_GCS_SYSID", "SYSID_MYGCS"])?,
+        gcs_sysid_high: int(&["MAV_GCS_SYSID_HI"])?,
+    };
+    let guided = Guided {
+        guided_p: lookup(&["GUIDED_P"])?,
+        sink_max_mps: lookup(&["TECS_SINK_MAX"])?.value(),
+        roll_limit_deg: lookup(&["ROLL_LIMIT_DEG"])?.value(),
     };
     if !answered {
         return Err("no reply from the aircraft".into());
     }
-    Ok(failsafe)
+    Ok(Params { failsafe, guided })
 }
 
 /// One parameter: `Some(Some(value))`, `Some(None)` if ArduPilot says it has no such parameter,
@@ -173,6 +246,66 @@ pub fn check(f: &Failsafe, fms_system_id: u8) -> Check {
     Check { summary, warnings }
 }
 
+/// Checks the guided commands' parameters against the `fms.toml` values that mirror them.
+pub fn check_guided(g: &Guided, expected: &Expected) -> Check {
+    let mut warnings = Vec::new();
+    match g.guided_p {
+        Lookup::Missing => warnings.push(
+            "GUIDED_P missing: this firmware has no guided heading and altitude commands (a build \
+             for a board with little flash?), so the FMS cannot steer. Use a full ArduPlane build."
+                .to_string(),
+        ),
+        Lookup::NoAnswer => warnings.push(
+            "GUIDED_P not answered: the guided commands are not checked. Firmware before 4.7 \
+             does not answer for a missing parameter: then it has no guided commands."
+                .to_string(),
+        ),
+        Lookup::Value(p) if differs(p, expected.heading_gain) => warnings.push(format!(
+            "GUIDED_P = {p} but heading_gain = {} in fms.toml: arcs get the wrong lead. \
+             Set heading_gain = {p}.",
+            expected.heading_gain
+        )),
+        Lookup::Value(_) => {}
+    }
+    if let Some(sink) = g.sink_max_mps
+        && differs(sink, expected.sink_limit_mps)
+    {
+        warnings.push(format!(
+            "TECS_SINK_MAX = {sink} but sink_limit_mps = {} in fms.toml: steep descents are \
+             judged wrongly. Set sink_limit_mps = {sink}.",
+            expected.sink_limit_mps
+        ));
+    }
+    if let Some(roll) = g.roll_limit_deg
+        && f64::from(roll) < expected.max_bank_deg
+    {
+        warnings.push(format!(
+            "ROLL_LIMIT_DEG = {roll} is below max_bank_deg = {} in fms.toml: ArduPlane banks at \
+             most {roll}°, so turns planned for more trail.",
+            expected.max_bank_deg
+        ));
+    }
+    let number =
+        |v: Option<f32>, unit: &str| v.map_or("not read".to_string(), |v| format!("{v}{unit}"));
+    let summary = format!(
+        "Guided commands: {}, TECS_SINK_MAX {}, ROLL_LIMIT_DEG {}",
+        match g.guided_p {
+            Lookup::Value(p) => format!("present (GUIDED_P {p})"),
+            Lookup::Missing => "missing (no GUIDED_P)".to_string(),
+            Lookup::NoAnswer => "not checked (GUIDED_P not answered)".to_string(),
+        },
+        number(g.sink_max_mps, " m/s"),
+        number(g.roll_limit_deg, "°"),
+    );
+    Check { summary, warnings }
+}
+
+/// More than rounding apart: `a` came as `f32`.
+fn differs(a: f32, b: f64) -> bool {
+    let a = f64::from(a);
+    (a - b).abs() > 1e-3 * a.abs().max(b.abs()).max(1.0)
+}
+
 /// `"1 (RTL)"`, or `"not read"`. `name` is a function given as an argument, as in Python.
 fn describe(value: Option<i32>, name: fn(i32) -> &'static str) -> String {
     value.map_or("not read".to_string(), |v| format!("{v} ({})", name(v)))
@@ -256,5 +389,78 @@ mod tests {
         assert_eq!(check.warnings.len(), 2); // long action and RC failsafe unknown
         assert!(check.summary.contains("long action not read"));
         assert!(check.summary.ends_with("ground station ID not read"));
+    }
+
+    const EXPECTED: Expected = Expected {
+        heading_gain: 5000.0,
+        sink_limit_mps: 5.0,
+        max_bank_deg: 30.0,
+    };
+
+    /// ArduPlane 4.7.3's defaults, as read from SITL (`f32` values).
+    const DEFAULTS: Guided = Guided {
+        guided_p: Lookup::Value(5000.0),
+        sink_max_mps: Some(5.0),
+        roll_limit_deg: Some(45.0),
+    };
+
+    #[test]
+    fn defaults_match_the_settings() {
+        let check = check_guided(&DEFAULTS, &EXPECTED);
+        assert_eq!(check.warnings, Vec::<String>::new());
+        assert_eq!(
+            check.summary,
+            "Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, ROLL_LIMIT_DEG 45°"
+        );
+    }
+
+    #[test]
+    fn firmware_without_guided_commands_is_a_warning() {
+        let g = Guided {
+            guided_p: Lookup::Missing,
+            ..DEFAULTS
+        };
+        let check = check_guided(&g, &EXPECTED);
+        assert_eq!(check.warnings.len(), 1);
+        assert!(check.warnings[0].starts_with("GUIDED_P missing"));
+        assert!(check.summary.starts_with("Guided commands: missing"));
+    }
+
+    #[test]
+    fn no_answer_is_not_taken_for_missing() {
+        let g = Guided {
+            guided_p: Lookup::NoAnswer,
+            ..DEFAULTS
+        };
+        let check = check_guided(&g, &EXPECTED);
+        assert!(check.warnings[0].starts_with("GUIDED_P not answered"));
+        assert!(check.summary.starts_with("Guided commands: not checked"));
+    }
+
+    #[test]
+    fn parameters_that_differ_from_fms_toml_are_warnings() {
+        let g = Guided {
+            guided_p: Lookup::Value(4000.0),
+            sink_max_mps: Some(4.2),
+            roll_limit_deg: Some(25.0),
+        };
+        let warnings = check_guided(&g, &EXPECTED).warnings;
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].ends_with("Set heading_gain = 4000."));
+        assert!(warnings[1].ends_with("Set sink_limit_mps = 4.2."));
+        assert!(warnings[2].starts_with("ROLL_LIMIT_DEG = 25 is below"));
+    }
+
+    #[test]
+    fn f32_rounding_is_not_a_difference() {
+        let g = Guided {
+            sink_max_mps: Some(4.2),
+            ..DEFAULTS
+        };
+        let expected = Expected {
+            sink_limit_mps: 4.2,
+            ..EXPECTED
+        };
+        assert!(check_guided(&g, &expected).warnings.is_empty());
     }
 }

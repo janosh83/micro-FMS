@@ -6,7 +6,7 @@
 //! Four threads:
 //! ```text
 //!   receive ── mission and ──> requests: mission download, ──┐
-//!      │      parameter replies    failsafe settings         │ Event::Mission, Event::Failsafe
+//!      │      parameter replies    parameter check           │ Event::Mission, Event::Params
 //!      │                               ^                     │
 //!      │ Event::Message                │ Request             v
 //!      └────────────────────────> control loop (main thread, 2 Hz tick) ──> commands
@@ -291,7 +291,7 @@ fn fly(
         let mut control =
             Control::new(connection, me, target_system, settings, requests_tx, web_tx);
         control.request_download();
-        control.request_failsafe_check();
+        control.request_params_check();
         run_control(&mut control, events, clock)
         // Returning drops `control` and `events`, so the other threads find their channels
         // closed and end, and the scope can finish.
@@ -330,7 +330,7 @@ fn receive(
     }
 }
 
-/// The request thread: mission downloads and failsafe checks, one at a time, the results sent
+/// The request thread: mission downloads and parameter checks, one at a time, the results sent
 /// back as events. Several requests of a kind waiting are answered once. Ends when the control
 /// loop is gone.
 fn serve_requests(
@@ -356,10 +356,10 @@ fn serve_requests(
                 return;
             }
         }
-        if pending.contains(&Request::Failsafe) {
+        if pending.contains(&Request::Params) {
             let result = params::read(connection, &replies, &me, target_system, clock)
                 .map_err(|e| e.to_string());
-            if events.send(Event::Failsafe(result)).is_err() {
+            if events.send(Event::Params(result)).is_err() {
                 return;
             }
         }

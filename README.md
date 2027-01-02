@@ -253,4 +253,17 @@ The FMS reads these when it connects and on every switch into GUIDED. It prints 
 appear in the CDU's event log too. It only warns: it flies whatever the settings. Older
 firmware calls `MAV_GCS_SYSID` `SYSID_MYGCS`, which is read instead.
 
+It checks the guided commands the same way, with a second summary line:
+
+```
+Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, ROLL_LIMIT_DEG 65°
+```
+
+- `GUIDED_P` missing: the firmware was built without the guided heading and altitude commands
+  (builds for boards with little flash leave them out), and the FMS cannot steer it. Use a full
+  ArduPlane build. Reading the parameter tells without sending a flight command.
+- `GUIDED_P` or `TECS_SINK_MAX` different from `heading_gain` or `sink_limit_mps` in `fms.toml`:
+  set the `fms.toml` value to the aircraft's.
+- `ROLL_LIMIT_DEG` below `max_bank_deg`: ArduPlane will bank less than the FMS plans for.
+
 Test results so far are in [docs/testing.md](docs/testing.md).
