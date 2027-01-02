@@ -324,6 +324,71 @@ pub fn predict(
     }
 }
 
+/// A route's predictions kept from when it started, to compare with what happens: each waypoint
+/// reported once, as the route moves on past it. For calibration: the event log then shows how
+/// far off the predictions were, flight by flight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EtaCheck {
+    /// The waypoints still to be reached, in order.
+    waiting: Vec<WaypointEta>,
+}
+
+impl EtaCheck {
+    pub fn new(prediction: &Prediction) -> Self {
+        EtaCheck {
+            waiting: prediction.waypoints.clone(),
+        }
+    }
+
+    /// The waypoints the route has now moved on past, those up to `index` (the route's point
+    /// index: the active leg starts there), each only once. `usize::MAX` when the route is
+    /// finished: all of them.
+    pub fn reached(&mut self, index: usize) -> Vec<WaypointEta> {
+        // `partition_point` finds where the ones still ahead start, like `bisect` in Python:
+        // the list is in order.
+        let n = self.waiting.partition_point(|w| w.index <= index);
+        // `drain` takes them out of the list and hands them over.
+        self.waiting.drain(..n).collect()
+    }
+}
+
+/// The event log's line for a waypoint reached `flown_s` after the route started, at `alt_m`,
+/// against `predicted` then. `leg`: the same since the waypoint before was reached, where that
+/// was not the start: predicted then, and flown since. It shows the model's error apart from
+/// what the wind estimate had wrong at the start.
+pub fn eta_note(
+    predicted: &WaypointEta,
+    flown_s: f64,
+    leg: Option<(&WaypointEta, f64)>,
+    alt_m: f64,
+) -> String {
+    let leg = leg.map_or(String::new(), |(p, flown_s)| {
+        format!(
+            "; leg {flown_s:.1} s, predicted {}",
+            off(p.sequence_s, flown_s)
+        )
+    });
+    let alt = predicted.alt_m.map_or(String::new(), |p| {
+        format!("; at {alt_m:.0} m, predicted {p:.0} m")
+    });
+    format!(
+        "WP{} reached at {flown_s:.1} s, predicted {}{leg}{alt}",
+        predicted.index,
+        off(predicted.sequence_s, flown_s)
+    )
+}
+
+/// "44.0 s (+1.5 s, +3%)": a predicted time and how far off it was.
+fn off(predicted_s: f64, flown_s: f64) -> String {
+    let error_s = flown_s - predicted_s;
+    let percent = if predicted_s > 0.0 {
+        format!(", {:+.0}%", error_s / predicted_s * 100.0)
+    } else {
+        String::new()
+    };
+    format!("{predicted_s:.1} s ({error_s:+.1} s{percent})")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +631,51 @@ mod tests {
             None,
         );
         assert!(p.vertical.is_empty());
+    }
+
+    fn eta(index: usize, sequence_s: f64) -> WaypointEta {
+        WaypointEta {
+            index,
+            distance_m: 0.0,
+            time_s: sequence_s,
+            sequence_s,
+            alt_m: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn eta_check_reports_each_waypoint_once() {
+        let prediction = Prediction {
+            waypoints: vec![eta(1, 10.0), eta(2, 50.0), eta(3, 90.0)],
+            ..Prediction::default()
+        };
+        let mut check = EtaCheck::new(&prediction);
+        assert_eq!(check.reached(0), [], "on the first leg: none yet");
+        let first: Vec<usize> = check.reached(1).iter().map(|w| w.index).collect();
+        assert_eq!(first, [1]);
+        assert_eq!(check.reached(1), [], "only once");
+        // Two at once (a short leg between two ticks), then the end of the route.
+        let next: Vec<usize> = check.reached(usize::MAX).iter().map(|w| w.index).collect();
+        assert_eq!(next, [2, 3]);
+    }
+
+    #[test]
+    fn eta_notes_say_how_far_off() {
+        assert_eq!(
+            eta_note(&eta(3, 44.0), 45.5, None, 98.4),
+            "WP3 reached at 45.5 s, predicted 44.0 s (+1.5 s, +3%); at 98 m, predicted 100 m"
+        );
+        assert_eq!(
+            eta_note(&eta(3, 44.0), 45.5, Some((&eta(3, 20.0), 20.5)), 98.4),
+            "WP3 reached at 45.5 s, predicted 44.0 s (+1.5 s, +3%); \
+             leg 20.5 s, predicted 20.0 s (+0.5 s, +2%); at 98 m, predicted 100 m"
+        );
+        let mut no_alt = eta(1, 0.0);
+        no_alt.alt_m = None;
+        assert_eq!(
+            eta_note(&no_alt, 0.5, None, 50.0),
+            "WP1 reached at 0.5 s, predicted 0.0 s (+0.5 s)"
+        );
     }
 
     #[test]

@@ -76,6 +76,7 @@ control after the step.
 | 4.10 | Teardrop in wind | Up to ~720 m out, within ~36 m (SITL, 8 m/s) | |
 | 4.11 | Speed changes: a leg at a slow speed (e.g. 16 m/s), then a turn onto a fast one (e.g. 28 m/s), within `AIRSPEED_MIN`..`MAX` | "airspeeds: ..." when the plan loads, no "refused"; slows down within 1 m/s in ~13 s, speeds up in ~11 s (SITL); the speed-up turn within ~20 m (SITL 18 m); cruise again after leaving GUIDED | |
 | 4.12 | RC loss in GUIDED, high up | RTL about 5 s after the loss; FMS: "Not GUIDED: FMS only watches" | |
+| 4.13 | A route of several legs, calm if possible | A "WPn reached" note per waypoint; from the start within ~2%, legs within ~3% once the wind is settled (SITL). Keep the log: it calibrates the predictions | |
 
 Not to provoke in flight, checked in SITL only: position lost (the FMS stops commanding after 2 s,
 ArduPlane keeps the last targets), a ground station lost (`FS_GCS_ENABL`).

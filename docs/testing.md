@@ -392,6 +392,36 @@ down in 400 m is a miss (predicted 100+ m where 60 m is due), 140 m down in 1000
 1000 m are not, 100 m down in 400 m is 11 m high calm and 34 m with 8 m/s behind (a miss), and a
 waypoint below the minimum altitude counts as it. New: 150 m up in 500 m is a miss (low).
 
+### Waypoints reached against the predictions
+
+The event log's "WPn reached" notes, SITL, the 6-waypoint route, engaged right after takeoff.
+Time from the start (predicted on engaging) and leg (predicted at the waypoint before):
+
+| | fms-0038, calm | | fms-0040, 8 m/s from 300° | |
+|---|---|---|---|---|
+| | from start | leg | from start | leg |
+| WP1 | +0.4 s | | -0.6 s | |
+| WP2 | +0.1 s | 0% | +8.8 s | +169% (+17.9 s) |
+| WP3 | +0.1 s | 0% | +17.7 s | +20% |
+| WP4 | -2.5 s (-2%) | -2% | +47.5 s (+39%) | +3% |
+| WP5 | +0.9 s | +1% | +50.3 s | +1% |
+| WP6 | +1.2 s (+1%) | +1% | +49.3 s (+25%) | +2% |
+
+Altitudes within 2 m of the prediction in both. Calm, within 2.5 s all the way. In wind, once the
+estimate settled (7.5 of 8 m/s by WP3) each leg was within 3%, but the start's prediction was
+made with 3.5 m/s of wind, while the plane came out of the takeoff at 31 m/s groundspeed. The
+turn at WP1 was planned for the smaller wind and the plane swung 247 m outside it. Predictions
+measure from abeam, so the way back to the track (leg 2: 10.6 s predicted, 28.5 s flown) is not
+in them. An earlier flight in the same wind (fms-0039) missed the turn less: +25% at WP3,
++22% at the end.
+
+Through the fake connection (`fake.rs`, the square): each waypoint once, within 3% from the
+start, legs +4-5% (the simulated plane trails its turns).
+
+A replay cannot check these against logs flown before a new parameter request: the replay has
+no answer to it, and while it waits the logged answers to later requests (`AIRSPEED_CRUISE`)
+go by. fms-0035 replayed predicted 17% early, at the current airspeed of the takeoff climb.
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

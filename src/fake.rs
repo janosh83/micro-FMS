@@ -567,6 +567,39 @@ mod tests {
     }
 
     #[test]
+    fn each_waypoint_reached_is_noted_against_the_prediction() {
+        let square = vec![
+            wp(0.0, 800.0, 80.0),
+            wp(45.0, 800.0 * 2f64.sqrt(), 100.0),
+            wp(90.0, 800.0, 100.0),
+            wp(0.0, 0.0, 60.0),
+        ];
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), square);
+        control.request_params_check();
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 200.0);
+        let notes: Vec<String> = rig
+            .notes()
+            .into_iter()
+            .filter(|n| n.contains(" reached at "))
+            .collect();
+        println!("{notes:#?}");
+        assert_eq!(notes.len(), 4, "each waypoint once: {notes:?}");
+        for (i, note) in notes.iter().enumerate() {
+            assert!(note.starts_with(&format!("WP{} reached", i + 1)), "{note}");
+            // "(+1.5 s, +3%)": within 4%, as sim.rs.
+            let percent: f64 = note
+                .split(", ")
+                .find_map(|part| part.split('%').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("no percentage in {note}"));
+            assert!(percent.abs() <= 4.0, "{note}");
+            // After the first, each also has its leg.
+            assert_eq!(note.contains("; leg "), i > 0, "{note}");
+        }
+    }
+
+    #[test]
     fn a_stale_position_stops_the_commands() {
         let link = FakeLink::default();
         let (mut control, mut rig) = rig(&link, plane(), straight());

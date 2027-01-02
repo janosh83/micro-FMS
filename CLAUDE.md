@@ -89,6 +89,9 @@ plane: keep its expected values in step when SITL or simulator results change.
 - Predictions are only as good as ArduPilot's wind estimate, which settles slowly after takeoff
   (SITL, 8 m/s: 3.4 m/s on selecting GUIDED, 7 m/s after 30 s). Then a route into the wind is
   predicted 10% early. Without an airspeed sensor it may be slower still: check on the real plane.
+  Engaged straight after a takeoff downwind, the first turn was planned for that low wind and
+  overshot by 247 m (SITL, 8 m/s). Predictions measure from abeam, so they leave out the way back
+  to the track.
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
 - Teardrops are large: 435 m from the waypoint calm, up to 722 m with 8 m/s of wind (SITL). Mind
   the geofence and line of sight. In that wind they trail by up to 36 m (SITL at 22.5°; 67 m at
@@ -120,7 +123,8 @@ In progress (branch `predictions`): step 8, predictions, advisory only (never ch
    `vnav::steep_descents`). Done; within 0.6 m of SITL.
 5. Battery (electric plane): `BATTERY_STATUS`, mAh per waypoint and at the end, hold endurance,
    reserve check including the return home. Cruise current unknown yet: measure in flight.
-6. Predicted vs actual waypoint times in the event log, for calibration.
+6. Predicted vs actual waypoint times in the event log, for calibration: from the start and per
+   leg (`predict::EtaCheck`). Done; SITL calm within 2.5 s, legs in settled wind within 3%.
 
 Candidates next:
 

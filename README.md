@@ -80,6 +80,19 @@ It predicts the altitudes too: a copy of VNAV is flown ahead along the same path
 the aircraft following its targets at most at `climb_limit_mps` and `sink_limit_mps`. That gives
 the altitude where each waypoint's is due, and where each climb ends (top of climb) and each
 descent starts (top of descent).
+
+Each waypoint reached (where the route moves on, at its turn) is noted in the event log against
+the predictions, for calibrating them on the real plane:
+
+```
+WP3 reached at 67.5 s, predicted 49.7 s (+17.7 s, +36%); leg 30.5 s, predicted 25.4 s (+5.1 s, +20%); at 100 m, predicted 100 m
+```
+
+The first time counts from when the route started or resumed, predicted then. The leg is from
+the waypoint before, predicted when that was reached, with the wind estimate of that moment: a
+leg that is off where the whole is not means the model is; the whole off where the legs are not
+means the wind estimate was, at the start. Predictions measure along the path from abeam the
+aircraft, so a plane far off the track arrives later than predicted.
 They are advice only and never change a command. In the simulator they come within 3% of the
 flown times (`docs/testing.md`, "Predictions"). More to come: see the roadmap in `CLAUDE.md`.
 

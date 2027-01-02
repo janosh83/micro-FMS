@@ -12,7 +12,7 @@ use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
-use crate::predict::AirspeedRatio;
+use crate::predict::{self, AirspeedRatio, EtaCheck};
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -84,6 +84,11 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     next_seq: u64,
     /// The last parameter check's result, so an unchanged one is not noted again.
     last_params: Option<std::result::Result<params::Params, String>>,
+    /// The predictions made when the route started or resumed, and when that was: each
+    /// waypoint reached is noted against them.
+    eta_check: Option<(EtaCheck, Instant)>,
+    /// The same, made again each time a waypoint is reached, for the leg after it.
+    leg_check: Option<(EtaCheck, Instant)>,
 }
 
 impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
@@ -115,6 +120,8 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             log: VecDeque::with_capacity(LOG_LENGTH),
             next_seq: 0,
             last_params: None,
+            eta_check: None,
+            leg_check: None,
         }
     }
 
@@ -333,6 +340,48 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         }
     }
 
+    /// Notes each waypoint the route has just moved on past (at its turn; the last one into the
+    /// hold) against the predictions made when the route started or resumed.
+    fn note_waypoints_reached(&mut self, nav: Nav, now: Instant) {
+        // Waypoints up to this point index are behind: the active leg starts there.
+        let up_to = match self.fms.phase() {
+            Phase::Enroute { route, .. } => route.active_leg(),
+            Phase::Hold { .. } => usize::MAX,
+            Phase::Standby => return,
+        };
+        let Some((check, start)) = &mut self.eta_check else {
+            return;
+        };
+        let reached = check.reached(up_to);
+        if reached.is_empty() {
+            return;
+        }
+        let flown_s = now.saturating_duration_since(*start).as_secs_f64();
+        // Rust sees that `check` borrows only the field `eta_check`, so `leg_check`, another
+        // field, may be taken meanwhile. `self.note(..)` needs all of `self`: it comes after.
+        let mut leg = self.leg_check.take();
+        let lines: Vec<String> = reached
+            .iter()
+            .map(|w| {
+                // From the route's start, the leg would say the same again.
+                let leg_eta =
+                    leg.as_mut()
+                        .filter(|(_, at)| at != start)
+                        .and_then(|(leg_check, at)| {
+                            let p = leg_check.reached(w.index).pop()?;
+                            Some((p, now.saturating_duration_since(*at).as_secs_f64()))
+                        });
+                let leg_eta = leg_eta.as_ref().map(|(p, s)| (p, *s));
+                predict::eta_note(w, flown_s, leg_eta, nav.alt_m)
+            })
+            .collect();
+        // Predicted again from here, with the latest wind, for the next leg.
+        self.leg_check = self.fms.predict(nav).map(|p| (EtaCheck::new(&p), now));
+        for line in lines {
+            self.note(line);
+        }
+    }
+
     /// Warns about waypoint altitudes the aircraft is predicted to miss: climbs and descents
     /// steeper than its limits, at the airspeeds and in the wind now. On the ground the airspeed
     /// is unknown, so they are checked on the next engage in the air (every switch into GUIDED).
@@ -386,8 +435,17 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             Engage::NoPosition => "No position: the route starts when there is one".to_string(),
         };
         self.note(message);
+        // Compared from here on: a resumed route too, as the old times no longer apply.
+        let nav = self.fresh_nav(now);
+        self.eta_check = match engage {
+            Engage::Started { .. } | Engage::Resumed { .. } => nav
+                .and_then(|n| self.fms.predict(n))
+                .map(|p| (EtaCheck::new(&p), now)),
+            Engage::NoWaypoints | Engage::NoPosition => None,
+        };
+        self.leg_check = self.eta_check.clone();
         if matches!(engage, Engage::Started { .. } | Engage::Resumed { .. }) {
-            self.check_altitudes(self.fresh_nav(now));
+            self.check_altitudes(nav);
         }
     }
 
@@ -412,7 +470,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     self.position_lost = false;
                     self.note("Position back");
                 }
-                self.steer(nav)?
+                self.steer(nav, now)?
             }
             None => {
                 if let Some((_, at)) = self.nav
@@ -432,7 +490,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     }
 
     /// Guidance for `nav`, sent while GUIDED, and printed.
-    fn steer(&mut self, nav: Nav) -> Result<Option<Output>> {
+    fn steer(&mut self, nav: Nav, now: Instant) -> Result<Option<Output>> {
         let status = format!(
             "alt {:5.1} m | gs {:4.1} m/s | flying {:5.1}° | wind {:3.0}°/{:4.1} m/s",
             nav.alt_m,
@@ -455,6 +513,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             };
             self.note(message);
         }
+        self.note_waypoints_reached(nav, now);
         let label = phase_label(self.fms.phase());
         let Some(out) = output else {
             println!("    {label} | {status}");
