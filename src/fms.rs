@@ -92,6 +92,10 @@ impl Fms {
         &self.phase
     }
 
+    pub fn tuning(&self) -> &Tuning {
+        &self.tuning
+    }
+
     /// The plan from the aircraft's mission.
     pub fn plan(&self) -> &[Waypoint] {
         &self.plan
@@ -245,6 +249,7 @@ mod tests {
         teardrop_bank_deg: 30.0,
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
+        sink_limit_mps: 5.0,
         min_alt_m: 30.0,
     };
 

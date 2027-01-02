@@ -154,7 +154,10 @@ the web address and the flight log directory. Every key is documented in the fil
 values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
 The FMS reads the file at startup, so restart it after a change.
 
-Set `heading_gain` to the aircraft's `GUIDED_P` parameter. `teardrop_bank_deg` trades a teardrop's
+Set `heading_gain` to the aircraft's `GUIDED_P` parameter, and `sink_limit_mps` to its
+`TECS_SINK_MAX`. A plan downloaded in the air gets a `WARNING:` for each descent between waypoints
+that would need more sink than that at the current airspeed and wind: it would arrive late. Move
+the waypoints apart or change their altitudes in QGroundControl. `teardrop_bank_deg` trades a teardrop's
 size in wind against how well the plane can hold it: recheck it once the real plane's turn rate is
 known.
 

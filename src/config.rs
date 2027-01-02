@@ -122,6 +122,7 @@ impl Settings {
         check("tuning.teardrop_bank_deg", t.teardrop_bank_deg, 5.0, 60.0);
         check("tuning.heading_gain", t.heading_gain, 100.0, 50000.0);
         check("tuning.descent_rate_mps", t.descent_rate_mps, 0.5, 10.0);
+        check("tuning.sink_limit_mps", t.sink_limit_mps, 0.5, 20.0);
         check("tuning.min_alt_m", t.min_alt_m, 0.0, 500.0);
         if let Err(e) = self.web_address.parse::<std::net::SocketAddr>() {
             problems.push(format!(
@@ -139,6 +140,12 @@ impl Settings {
             problems.push(format!(
                 "tuning.teardrop_bank_deg ({}) must be below max_bank_deg ({}), leaving bank to correct with",
                 t.teardrop_bank_deg, self.max_bank_deg
+            ));
+        }
+        if t.descent_rate_mps > t.sink_limit_mps {
+            problems.push(format!(
+                "tuning.descent_rate_mps ({}) must not be above tuning.sink_limit_mps ({})",
+                t.descent_rate_mps, t.sink_limit_mps
             ));
         }
         if t.turn_bank_deg > t.teardrop_bank_deg {

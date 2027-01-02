@@ -12,6 +12,7 @@ use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
+use crate::vnav;
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -48,6 +49,9 @@ pub enum Request {
     Mission,
     Failsafe,
 }
+
+/// Below this airspeed the aircraft is taken to be on the ground: too slow to check descents with.
+const MIN_FLYING_AIRSPEED_MPS: f64 = 10.0;
 
 /// `'a` is a lifetime: `Control` borrows the connection and must not outlive it. `C` is any
 /// connection type (TCP, UDP, serial); the compiler makes a version of `Control` for the one used.
@@ -250,6 +254,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         for line in describe_plan(&plan) {
             self.note(line);
         }
+        self.check_descents(&plan.waypoints);
         if self.guided && plan.waypoints.is_empty() {
             self.note("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
         }
@@ -258,6 +263,38 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             if self.guided {
                 self.engage(now);
             }
+        }
+    }
+
+    /// Warns about descents steeper than the aircraft can sink, for the airspeed and wind now.
+    /// Before flying the airspeed is unknown, so they are checked on the next download in the air
+    /// (every switch into GUIDED).
+    fn check_descents(&mut self, waypoints: &[crate::route::Waypoint]) {
+        let flying = self
+            .nav
+            .map(|(nav, _)| (nav.ground - self.wind).speed_mps());
+        let Some(airspeed_mps) = flying.filter(|&a| a >= MIN_FLYING_AIRSPEED_MPS) else {
+            let descends = waypoints
+                .windows(2)
+                .any(|w| matches!((w[0].alt_m, w[1].alt_m), (Some(a), Some(b)) if b < a));
+            if descends {
+                self.note("Descents not checked against the sink limit: not flying yet");
+            }
+            return;
+        };
+        let tuning = *self.fms.tuning();
+        for d in vnav::steep_descents(waypoints, airspeed_mps, self.wind, &tuning) {
+            self.note(format!(
+                "WARNING: WP{} {:.0} m to WP{} {:.0} m in {:.0} m needs {:.1} m/s of sink at \
+                 {airspeed_mps:.0} m/s in this wind, more than the {} m/s limit: it will arrive late",
+                d.from_wp + 1,
+                d.from_alt_m,
+                d.to_wp + 1,
+                d.to_alt_m,
+                d.distance_m,
+                d.needed_mps,
+                tuning.sink_limit_mps
+            ));
         }
     }
 

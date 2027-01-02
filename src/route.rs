@@ -38,6 +38,9 @@ pub struct Tuning {
     pub heading_gain: f64,
     /// VNAV descends along a path this steep, in m/s at the current groundspeed.
     pub descent_rate_mps: f64,
+    /// The fastest the autopilot will sink (ArduPlane's `TECS_SINK_MAX`). A descent between
+    /// waypoints that needs more arrives late: the FMS warns when it gets the plan.
+    pub sink_limit_mps: f64,
     /// VNAV never commands lower than this, in meters above home, whatever the plan says.
     pub min_alt_m: f64,
 }
@@ -59,6 +62,8 @@ impl Default for Tuning {
             // ArduPlane's default GUIDED_P.
             heading_gain: 5000.0,
             descent_rate_mps: 3.0,
+            // ArduPlane's default TECS_SINK_MAX.
+            sink_limit_mps: 5.0,
             min_alt_m: 30.0,
         }
     }
@@ -354,6 +359,7 @@ mod tests {
         teardrop_bank_deg: 35.0,
         heading_gain: 5000.0,
         descent_rate_mps: 3.0,
+        sink_limit_mps: 5.0,
         min_alt_m: 30.0,
     };
 

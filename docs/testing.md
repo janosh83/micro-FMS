@@ -275,6 +275,12 @@ VNAV notes above: SITL trailed the path by ~10 m, 70 m at the turn start for 60 
 
 Never below the target. The too-steep case arrives 47 m high, with no warning from the FMS.
 
+Steep descents, 2027-01-02, SITL (`fms-0021.tlog`): a plan of 150 m, then 60 m 400 m on. On the
+download at startup, on the ground: "Descents not checked against the sink limit: not flying yet".
+On selecting GUIDED after takeoff: "WARNING: WP1 150 m to WP2 60 m in 400 m needs 6.0 m/s of sink
+at 26 m/s in this wind, more than the 5 m/s limit: it will arrive late". Replays of older flights
+(level or gentle descents): no warning.
+
 ## Replay against the original commands
 
 2027-01-02. The replay compares its course and altitude commands with the original FMS's in the
