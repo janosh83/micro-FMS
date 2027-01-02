@@ -38,7 +38,12 @@ The plan lives in ArduPilot's mission:
    and flies it.
 
 The FMS uses the `NAV_WAYPOINT` items in global frames and skips the rest (takeoff, RTL and so on).
-Altitudes are taken above home. The same mission can be flown in AUTO by ArduPilot alone, as a
+Altitudes are taken above home. A speed change (`DO_CHANGE_SPEED`, "Change speed" in
+QGroundControl, or a waypoint's "Flight speed") sets the airspeed from the next waypoint's leg on;
+the FMS sends it with the course and altitude. Without one it sends no speed and ArduPlane flies its
+cruise airspeed (`AIRSPEED_CRUISE`). Groundspeed changes and "back to default" are skipped, as is
+throttle. Keep speeds within `AIRSPEED_MIN`..`AIRSPEED_MAX`: ArduPlane refuses others, and the
+FMS notes the refusal. The same mission can be flown in AUTO by ArduPilot alone, as a
 fallback and for comparison. No network to the Pi is needed.
 
 ### Flight phases
@@ -53,6 +58,8 @@ fallback and for comparison. No network to the Pi is needed.
   wind.
 - **Hold**: after the last waypoint, a right-hand orbit tangent to the last leg, at the last
   waypoint's altitude.
+
+Turns onto a faster leg are planned for its speed: the plane speeds up in the turn.
 
 VNAV climbs at once to the next waypoint's altitude. It descends on a path at a set sink rate
 (3 m/s), starting at the top of descent. It never commands lower than a minimum altitude (30 m).

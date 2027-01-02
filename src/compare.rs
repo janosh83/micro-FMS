@@ -15,6 +15,7 @@ const PAIR_WINDOW_US: u64 = 250_000;
 /// Smaller differences are rounding (the commands carry `f32`).
 const SAME_COURSE_DEG: f64 = 0.5;
 const SAME_ALT_M: f64 = 0.5;
+const SAME_SPEED_MPS: f64 = 0.1;
 const SAME_ACCEL_MPS2: f64 = 0.01;
 /// How many differences the report lists one by one.
 const LISTED: usize = 10;
@@ -23,6 +24,7 @@ const LISTED: usize = 10;
 pub enum Kind {
     Course,
     Altitude,
+    Speed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +46,7 @@ impl Command {
         let (kind, value, accel_mps2) = match c.command {
             MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING => (Kind::Course, c.param2, c.param3),
             MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE => (Kind::Altitude, c.z, 0.0),
+            MavCmd::MAV_CMD_GUIDED_CHANGE_SPEED => (Kind::Speed, c.param2, 0.0),
             _ => return None,
         };
         Some(Command {
@@ -58,7 +61,7 @@ impl Command {
     fn difference(&self, other: &Command) -> f64 {
         match self.kind {
             Kind::Course => lnav::course_change_deg(self.value, other.value).abs(),
-            Kind::Altitude => (other.value - self.value).abs(),
+            Kind::Altitude | Kind::Speed => (other.value - self.value).abs(),
         }
     }
 
@@ -66,6 +69,7 @@ impl Command {
         let tolerance = match self.kind {
             Kind::Course => SAME_COURSE_DEG,
             Kind::Altitude => SAME_ALT_M,
+            Kind::Speed => SAME_SPEED_MPS,
         };
         self.difference(other) <= tolerance
             && (self.accel_mps2 - other.accel_mps2).abs() <= SAME_ACCEL_MPS2
@@ -175,10 +179,16 @@ impl Comparison {
         let mut differences = Vec::new();
         let course = self.tally(Kind::Course, &mut differences);
         let altitude = self.tally(Kind::Altitude, &mut differences);
+        let speed = self.tally(Kind::Speed, &mut differences);
         differences.sort_by_key(|d| d.time_us);
 
         let mut out = String::from("Commands, replay against the original:\n");
-        for (name, unit, t) in [("course", "°", &course), ("altitude", " m", &altitude)] {
+        let mut kinds = vec![("course", "°", &course), ("altitude", " m", &altitude)];
+        // Speeds only where the mission had any.
+        if speed.original + speed.replayed > 0 {
+            kinds.push(("speed", " m/s", &speed));
+        }
+        for (name, unit, t) in kinds {
             out += &format!(
                 "  {name:<8} {} original, {} replayed: {} the same, {} differ (at most {:.1}{unit}), \
                  {} only in the original, {} only in the replay\n",
@@ -204,6 +214,7 @@ impl Comparison {
                     format!("{:5.1}° at {:.2} m/s²", c.value, c.accel_mps2)
                 }
                 (Some(c), Kind::Altitude) => format!("{:5.1} m", c.value),
+                (Some(c), Kind::Speed) => format!("{:5.1} m/s", c.value),
             };
             let seconds = d.time_us.saturating_sub(start_us) as f64 / 1e6;
             out += &format!(
@@ -220,8 +231,9 @@ impl Comparison {
     #[cfg(test)]
     pub fn is_same(&self) -> bool {
         let mut differences = Vec::new();
-        self.tally(Kind::Course, &mut differences);
-        self.tally(Kind::Altitude, &mut differences);
+        for kind in [Kind::Course, Kind::Altitude, Kind::Speed] {
+            self.tally(kind, &mut differences);
+        }
         differences.is_empty()
     }
 }
@@ -336,5 +348,28 @@ mod tests {
         assert_eq!((a.kind, a.value), (Kind::Altitude, 80.0));
         let heartbeat = MavMessage::HEARTBEAT(Default::default());
         assert!(Command::from_message(9, &heartbeat).is_none());
+    }
+
+    #[test]
+    fn speeds_are_compared_and_shown_only_if_any() {
+        let speed = |time_ms: u64, mps: f64| Command {
+            time_us: time_ms * 1000,
+            kind: Kind::Speed,
+            value: mps,
+            accel_mps2: 0.0,
+        };
+        let c = compare(&[speed(0, 18.0)], &[speed(0, 20.0)]);
+        assert!(!c.is_same());
+        assert!(
+            c.report(0)
+                .contains("  speed    1 original, 1 replayed: 0 the same, 1 differ")
+        );
+        let message = crate::guided::change_speed(1, 18.0);
+        assert_eq!(Command::from_message(0, &message), Some(speed(0, 18.0)));
+        assert!(
+            !compare(&[course(0, 90.0)], &[course(0, 90.0)])
+                .report(0)
+                .contains("speed")
+        );
     }
 }

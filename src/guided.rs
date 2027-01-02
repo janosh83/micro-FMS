@@ -14,11 +14,15 @@
 //!   *current* altitude on every update, so a few m/s puts it only centimeters away and the
 //!   aircraft barely moves (seen in SITL: 0.6 m/s sink with 6 m/s). We send 0, which makes the
 //!   demand the target itself, and shape descents by moving the target instead.
+//! - `MAV_CMD_GUIDED_CHANGE_SPEED`: likewise. param1 must be `SPEED_TYPE_AIRSPEED` (a groundspeed
+//!   is DENIED), param2 the airspeed in m/s, FAILED outside `AIRSPEED_MIN`..`AIRSPEED_MAX`.
+//!   param3 is the acceleration in m/s², 0 = as fast as possible. Without it GUIDED flies
+//!   `AIRSPEED_CRUISE`; once set, it holds until a mode change. The same speed again is ignored.
 
 use crate::lnav::{GRAVITY, wrap_360};
 use crate::vnav;
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_INT_DATA, HeadingType, MavCmd, MavFrame, MavMessage,
+    COMMAND_INT_DATA, HeadingType, MavCmd, MavFrame, MavMessage, SpeedType,
 };
 
 /// ArduPlane's `custom_mode` for GUIDED.
@@ -38,6 +42,19 @@ pub fn change_course(target_system: u8, course_deg: f64, max_bank_deg: f64) -> M
         param1: HeadingType::HEADING_TYPE_COURSE_OVER_GROUND.to_raw() as f32,
         param2: wrap_360(course_deg) as f32,
         param3: turn_accel(max_bank_deg) as f32,
+        ..Default::default()
+    })
+}
+
+/// Fly at `airspeed_mps`, reaching it as fast as ArduPlane's speed and height control allows.
+pub fn change_speed(target_system: u8, airspeed_mps: f64) -> MavMessage {
+    MavMessage::COMMAND_INT(COMMAND_INT_DATA {
+        target_system,
+        target_component: 1,
+        command: MavCmd::MAV_CMD_GUIDED_CHANGE_SPEED,
+        param1: SpeedType::SPEED_TYPE_AIRSPEED.to_raw() as f32,
+        param2: airspeed_mps as f32,
+        param3: 0.0,
         ..Default::default()
     })
 }

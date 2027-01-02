@@ -249,7 +249,7 @@ impl Rig {
     }
 
     fn position(&self) -> MavMessage {
-        let ground = self.plane.ground(&self.model);
+        let ground = self.plane.ground();
         MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
             lat: (self.plane.position.lat * 1e7).round() as i32,
             lon: (self.plane.position.lon * 1e7).round() as i32,
@@ -277,9 +277,10 @@ impl Rig {
                 continue;
             }
             let t = self.targets.get_or_insert(Targets {
-                course_deg: self.plane.ground(&self.model).track_deg(),
+                course_deg: self.plane.ground().track_deg(),
                 alt_m: self.plane.alt_m,
                 max_bank_deg: self.model.max_bank_deg,
+                airspeed_mps: None,
             });
             match command.command {
                 MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING => {
@@ -287,6 +288,9 @@ impl Rig {
                     t.max_bank_deg = (f64::from(command.param3) / GRAVITY).atan().to_degrees();
                 }
                 MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE => t.alt_m = f64::from(command.z),
+                MavCmd::MAV_CMD_GUIDED_CHANGE_SPEED => {
+                    t.airspeed_mps = Some(f64::from(command.param2));
+                }
                 _ => {}
             }
         }
@@ -346,6 +350,7 @@ mod tests {
         Waypoint {
             point: lnav::destination(HOME, bearing_deg, dist_m),
             alt_m: Some(alt_m),
+            speed_mps: None,
         }
     }
 
@@ -361,6 +366,7 @@ mod tests {
             heading_deg: 0.0,
             bank_deg: 0.0,
             alt_m: 50.0,
+            airspeed_mps: Model::default().airspeed_mps,
             wind: Velocity::CALM,
         }
     }
@@ -512,7 +518,7 @@ mod tests {
         rig.run(&mut control, &link, 40.0);
         assert!(rig.has_note("Plan changed"), "{:?}", rig.notes());
         // Heading for the new waypoint, east of where it is, and climbing to its altitude.
-        let track = rig.plane.ground(&rig.model).track_deg();
+        let track = rig.plane.ground().track_deg();
         assert!((45.0..135.0).contains(&track), "flying {track:.0}°");
         assert!(rig.plane.alt_m > 70.0, "at {:.0} m", rig.plane.alt_m);
     }
@@ -558,5 +564,66 @@ mod tests {
             rig.plane.alt_m
         );
         assert!(rig.has_note("Route complete: holding at the last waypoint"));
+    }
+
+    #[test]
+    fn the_mission_speed_is_commanded_and_nothing_without_one() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 5.0);
+        let speed = |s: &&Sent| s.command.command == MavCmd::MAV_CMD_GUIDED_CHANGE_SPEED;
+        assert!(!rig.sent.is_empty());
+        assert_eq!(
+            rig.sent.iter().filter(speed).count(),
+            0,
+            "a speed without one in the mission"
+        );
+
+        // A plan at 18 m/s, selected with GUIDED again.
+        rig.set_guided(false);
+        rig.mission = straight()
+            .into_iter()
+            .map(|w| Waypoint {
+                speed_mps: Some(18.0),
+                ..w
+            })
+            .collect();
+        rig.run(&mut control, &link, 2.0);
+        rig.set_guided(true);
+        let engaged_at = rig.t_s;
+        rig.run(&mut control, &link, 30.0);
+        let speeds: Vec<&Sent> = rig.sent_since(engaged_at).filter(speed).collect();
+        assert!(speeds.len() > 50, "{} speed commands", speeds.len());
+        for s in &speeds {
+            assert_eq!(s.command.param1, 0.0, "not an airspeed");
+            assert_eq!(s.command.param2, 18.0);
+        }
+        assert!(
+            (rig.plane.airspeed_mps - 18.0).abs() < 0.5,
+            "{:.1} m/s",
+            rig.plane.airspeed_mps
+        );
+        assert!(
+            rig.has_note("  airspeeds: 18 m/s to WP1"),
+            "{:?}",
+            rig.notes()
+        );
+        assert_eq!(rig.snapshot().airspeed_cmd_mps, Some(18.0));
+
+        // A mode change clears ArduPlane's speed; the next GUIDED gets it sent again.
+        rig.set_guided(false);
+        rig.run(&mut control, &link, 20.0);
+        assert!(
+            (rig.plane.airspeed_mps - 22.0).abs() < 0.5,
+            "back to cruise outside GUIDED"
+        );
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 30.0);
+        assert!(
+            (rig.plane.airspeed_mps - 18.0).abs() < 0.5,
+            "{:.1} m/s",
+            rig.plane.airspeed_mps
+        );
     }
 }

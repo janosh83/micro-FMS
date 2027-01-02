@@ -9,6 +9,9 @@ use serde::Deserialize;
 pub struct Waypoint {
     pub point: Point,
     pub alt_m: Option<f64>,
+    /// Airspeed for the leg to this waypoint, from the mission's speed changes; `None` if the
+    /// mission sets none (ArduPlane flies its cruise airspeed).
+    pub speed_mps: Option<f64>,
 }
 
 /// Settings for flying a route, read from the `[tuning]` table of `fms.toml`.
@@ -94,6 +97,8 @@ pub struct Route {
     /// What is left of the turn onto the active leg, the segment being flown first. Empty when
     /// flying the leg itself.
     turn: Vec<Segment>,
+    /// Commanded airspeed on the leg ending at each point (by point index; the start has none).
+    speeds: Vec<Option<f64>>,
     tuning: Tuning,
 }
 
@@ -107,6 +112,7 @@ impl Route {
             waypoints,
             active: 0,
             turn: Vec::new(),
+            speeds: Vec::new(),
             tuning,
         })
     }
@@ -115,6 +121,13 @@ impl Route {
     /// Takes `self` by value and gives it back changed, so it chains after `new`, like a builder.
     pub fn with_entry_turn(mut self, arc: Arc) -> Self {
         self.turn = vec![Segment::Arc(arc)];
+        self
+    }
+
+    /// The commanded airspeed on the leg to each point, by point index, so a turn onto a faster
+    /// leg is planned for the speed it will reach in the turn.
+    pub fn with_speeds(mut self, speeds: Vec<Option<f64>>) -> Self {
+        self.speeds = speeds;
         self
     }
 
@@ -190,7 +203,10 @@ impl Route {
         wind: Velocity,
     ) -> Option<(Vec<Segment>, f64)> {
         let (leg, next) = (self.leg(i)?, self.leg(i + 1)?);
-        let airspeed_mps = (ground - wind).speed_mps();
+        // The faster of now and the next leg's speed: a turn onto a faster leg speeds up in it,
+        // and one onto a slower leg starts at the speed it has.
+        let next_speed = self.speeds.get(i + 2).copied().flatten().unwrap_or(0.0);
+        let airspeed_mps = (ground - wind).speed_mps().max(next_speed);
         let change = lnav::course_change_deg(leg.track_deg(), next.track_deg());
         if change.abs() >= TEARDROP_FROM_DEG {
             // The turn back covers the whole manoeuvre's tracks: it starts on the outbound line,

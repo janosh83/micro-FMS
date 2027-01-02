@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub wind: Option<Wind>,
     pub lateral: Option<Lateral>,
     pub vertical: Option<Vertical>,
+    /// The airspeed commanded, `None` when none is (ArduPlane flies its cruise airspeed).
+    pub airspeed_cmd_mps: Option<f64>,
     /// The mission's waypoints.
     pub plan: Vec<Fix>,
     pub route: Option<RouteView>,
@@ -67,6 +69,8 @@ pub struct Fix {
     pub lat: f64,
     pub lon: f64,
     pub alt_m: Option<f64>,
+    /// Airspeed on the leg to it, from the mission.
+    pub speed_mps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -227,6 +231,7 @@ impl Snapshot {
                 lat: wp.point.lat,
                 lon: wp.point.lon,
                 alt_m: wp.alt_m,
+                speed_mps: wp.speed_mps,
             })
             .collect();
         let (route, hold) = match fms.phase() {
@@ -340,6 +345,7 @@ mod tests {
         let wp = |lat| Waypoint {
             point: Point { lat, lon: 16.0 },
             alt_m: Some(80.0),
+            speed_mps: None,
         };
         fms.set_plan(vec![wp(49.01), wp(49.02)]);
         let s = Snapshot::of_fms(&fms, "STANDBY".to_string(), None);
@@ -374,6 +380,7 @@ mod tests {
         let wp = |lat| Waypoint {
             point: Point { lat, lon: 16.0 },
             alt_m: Some(80.0),
+            speed_mps: None,
         };
         // North to the first waypoint, then back south: a reversal.
         fms.set_plan(vec![wp(49.02), wp(49.01)]);

@@ -19,7 +19,8 @@ plane: keep its expected values in step when SITL or simulator results change.
 - **ArduPilot flies**: stabilization, altitude and speed control, failsafes, geofence.
 - **The FMS decides where to go**: route, LNAV, VNAV, flight phases. Its loop runs at 2 Hz.
 - **The RC transmitter has the last word**: its mode switch goes straight to ArduPilot.
-- Control level: course, altitude (and later speed) targets in GUIDED mode, sent as `COMMAND_INT`.
+- Control level: course, altitude and airspeed targets in GUIDED mode, sent as `COMMAND_INT`.
+  Airspeed only where the mission sets one (`DO_CHANGE_SPEED`), for the legs after it.
   Not plain waypoints (ArduPilot would do the navigation) and not attitude targets (latency).
 - Keep navigation math (`lnav`, `vnav`, `route`, `fms`) free of MAVLink and I/O so it can be unit tested.
   `sim.rs` (test-only) flies routes through `Fms` with a plane model calibrated to SITL; its limits
@@ -53,7 +54,8 @@ plane: keep its expected values in step when SITL or simulator results change.
 
 - Compare against course over ground, not heading, so wind is handled.
 - Turn arcs, entry turns and the hold are planned for the highest groundspeed of the turn (airspeed +
-  wind if it passes downwind), so they can be held at full tailwind.
+  wind if it passes downwind), so they can be held at full tailwind. A turn onto a faster leg is
+  planned for that leg's airspeed (SITL speeds up 16 → 28 m/s in ~11 s, most of a 90° turn).
 - On an arc the commanded course leads the tangent by the error ArduPlane needs to hold the arc's bank:
   bank `atan(v²/gR)`, error `bank_cd / GUIDED_P` rad (`lead_for_bank_deg`). ArduPlane banks in
   proportion to course error, so a steady turn needs a steady error.
@@ -105,7 +107,7 @@ Candidates next:
 
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
 - `systemd` service on the Pi.
-- Speed control (`GUIDED_CHANGE_SPEED`), more phases, CDU input (decide access first).
+- More phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe
 altitude and within sight.
@@ -156,7 +158,12 @@ altitude and within sight.
 - Parameters (`params.rs`): `PARAM_REQUEST_READ` by name, index -1. ArduPlane 4.7 answers a missing
   name with `PARAM_ERROR`; older versions don't answer at all, so a timeout means "missing" too.
   Values are `f32` whatever the type. `param_id` is a `CharArray<16>`: `"NAME".into()`, `.to_str()`.
-- `MAV_CMD_GUIDED_CHANGE_SPEED` (43000): param1 = airspeed or groundspeed, param2 = m/s, param3 = acceleration.
+- `MAV_CMD_GUIDED_CHANGE_SPEED` (43000), checked in the source: `COMMAND_INT` only, GUIDED only.
+  param1 must be 0 (`SPEED_TYPE_AIRSPEED`, else DENIED), param2 = m/s (FAILED outside
+  `AIRSPEED_MIN`..`AIRSPEED_MAX`), param3 = acceleration, 0 = max. Cleared by mode change (back to
+  `AIRSPEED_CRUISE`); a repeat of the same value is ignored, so sending it every tick is harmless.
+- Mission `DO_CHANGE_SPEED`: param1 0 airspeed / 1 groundspeed, param2 m/s (-1 no change,
+  -2 back to default), param3 throttle.
 - These commands may be missing from firmware for boards with little flash (built without
   `AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED`): then they are answered `UNSUPPORTED`, and the
   `GUIDED_` parameters are missing too. The startup check reads `GUIDED_P` to tell, rather than

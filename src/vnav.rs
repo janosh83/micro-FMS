@@ -246,6 +246,7 @@ mod tests {
         Waypoint {
             point: lnav::destination(home, 0.0, dist_m),
             alt_m,
+            speed_mps: None,
         }
     }
 

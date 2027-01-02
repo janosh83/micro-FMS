@@ -88,6 +88,12 @@ pub fn download(
 }
 
 /// Picks the route waypoints out of a downloaded mission.
+///
+/// Speed changes (`DO_CHANGE_SPEED`, QGroundControl's per-waypoint flight speed) set the
+/// airspeed from where they stand on: each waypoint after one gets its speed, until the next.
+/// In AUTO ArduPlane applies them the same way, when it reaches them in the sequence. Only
+/// airspeeds are used (param1 0, param2 in m/s); a groundspeed (param1 1, a minimum groundspeed
+/// to ArduPlane) or "back to the default" (-2) is skipped, and -1 means no change.
 pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
     let mut plan = Plan {
         waypoints: Vec::new(),
@@ -100,6 +106,8 @@ pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
         .iter()
         .find(|item| item.seq == 0)
         .map(|home| f64::from(home.z));
+    // The airspeed set by the last speed change so far.
+    let mut speed = None;
     for item in items.iter().filter(|item| item.seq != 0) {
         // The `_INT` frames are deprecated synonyms, but QGroundControl still sends them (frame 6).
         #[allow(deprecated)]
@@ -125,7 +133,15 @@ pub fn plan(items: &[MISSION_ITEM_INT_DATA]) -> Plan {
                     lon: f64::from(item.y) / 1e7,
                 },
                 alt_m,
+                speed_mps: speed,
             });
+        } else if item.command == MavCmd::MAV_CMD_DO_CHANGE_SPEED
+            && item.param1 == 0.0
+            && (item.param2 > 0.0 || item.param2 == -1.0)
+        {
+            if item.param2 > 0.0 {
+                speed = Some(f64::from(item.param2));
+            }
         } else {
             plan.skipped.push((item.seq, item.command));
         }
@@ -214,6 +230,56 @@ mod tests {
         assert_eq!(p.waypoints[0].alt_m, Some(80.0));
         assert_eq!(p.waypoints[1].alt_m, None);
         assert_eq!(p.no_altitude, vec![2]);
+    }
+
+    fn speed(seq: u16, speed_type: f32, mps: f32) -> MISSION_ITEM_INT_DATA {
+        MISSION_ITEM_INT_DATA {
+            param1: speed_type,
+            param2: mps,
+            ..item(seq, MavCmd::MAV_CMD_DO_CHANGE_SPEED, 0.0, 0.0)
+        }
+    }
+
+    #[test]
+    fn speed_changes_apply_to_the_waypoints_after_them() {
+        let p = plan(&[
+            item(1, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.01, 16.0),
+            speed(2, 0.0, 18.0),
+            item(3, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.02, 16.0),
+            speed(4, 0.0, -1.0), // no change
+            item(5, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.03, 16.0),
+            speed(6, 0.0, 25.0),
+            item(7, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.04, 16.0),
+        ]);
+        let speeds: Vec<Option<f64>> = p.waypoints.iter().map(|w| w.speed_mps).collect();
+        assert_eq!(speeds, [None, Some(18.0), Some(18.0), Some(25.0)]);
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+    }
+
+    #[test]
+    fn a_speed_before_the_first_waypoint_applies_from_the_start() {
+        let p = plan(&[
+            speed(1, 0.0, 20.0),
+            item(2, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.01, 16.0),
+        ]);
+        assert_eq!(p.waypoints[0].speed_mps, Some(20.0));
+    }
+
+    #[test]
+    fn groundspeeds_and_back_to_default_are_skipped() {
+        let p = plan(&[
+            speed(1, 1.0, 15.0), // a groundspeed
+            speed(2, 0.0, -2.0), // back to the default
+            item(3, MavCmd::MAV_CMD_NAV_WAYPOINT, 49.01, 16.0),
+        ]);
+        assert_eq!(p.waypoints[0].speed_mps, None);
+        assert_eq!(
+            p.skipped,
+            [
+                (1, MavCmd::MAV_CMD_DO_CHANGE_SPEED),
+                (2, MavCmd::MAV_CMD_DO_CHANGE_SPEED)
+            ]
+        );
     }
 
     #[test]

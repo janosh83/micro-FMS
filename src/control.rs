@@ -228,7 +228,9 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             MavMessage::COMMAND_ACK(ack)
                 if matches!(
                     ack.command,
-                    MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING | MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE
+                    MavCmd::MAV_CMD_GUIDED_CHANGE_HEADING
+                        | MavCmd::MAV_CMD_GUIDED_CHANGE_ALTITUDE
+                        | MavCmd::MAV_CMD_GUIDED_CHANGE_SPEED
                 ) =>
             {
                 if ack.result != MavResult::MAV_RESULT_ACCEPTED {
@@ -413,15 +415,22 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             self.connection.send(&self.me, &course)?;
             let altitude = guided::change_altitude(self.target_system, v);
             self.connection.send(&self.me, &altitude)?;
+            // Only if the mission sets one: otherwise ArduPlane keeps its cruise airspeed.
+            if let Some(airspeed) = out.airspeed_mps {
+                let speed = guided::change_speed(self.target_system, airspeed);
+                self.connection.send(&self.me, &speed)?;
+            }
         }
         println!(
-            "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m | {status}",
+            "{} {label} | cross-track {:7.1} m | remaining {:7.1} m | course {:5.1}° | {:<7} {:4.0} m{} | {status}",
             if self.guided { "CMD" } else { "   " },
             g.cross_track_m,
             g.remaining_m,
             g.course_deg,
             format!("{:?}", v.mode).to_uppercase(),
             v.alt_m,
+            out.airspeed_mps
+                .map_or(String::new(), |s| format!(" | airspeed {s:4.1} m/s")),
         );
         Ok(Some(out))
     }
@@ -446,6 +455,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         snapshot.wind = Some(web::Wind::from_velocity(self.wind));
         snapshot.lateral = output.map(|o| o.lateral.into());
         snapshot.vertical = output.map(|o| o.vertical.into());
+        snapshot.airspeed_cmd_mps = output.and_then(|o| o.airspeed_mps);
         // `iter().cloned()` copies each entry; the log itself stays here.
         snapshot.log = self.log.iter().cloned().collect();
         self.web.send_replace(snapshot);
@@ -464,6 +474,20 @@ fn describe_plan(plan: &Plan) -> Vec<String> {
         plan.waypoints.len(),
         altitudes.join(", ")
     )];
+    // Each speed and the waypoint whose leg it starts on.
+    let mut speeds = Vec::new();
+    let mut last = None;
+    for (i, wp) in plan.waypoints.iter().enumerate() {
+        if wp.speed_mps != last {
+            last = wp.speed_mps;
+            if let Some(s) = wp.speed_mps {
+                speeds.push(format!("{s:.0} m/s to WP{}", i + 1));
+            }
+        }
+    }
+    if !speeds.is_empty() {
+        lines.push(format!("  airspeeds: {}", speeds.join(", then ")));
+    }
     for (seq, command) in &plan.skipped {
         lines.push(format!("  item {seq} skipped: {command:?}"));
     }

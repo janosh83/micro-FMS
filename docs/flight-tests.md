@@ -72,7 +72,8 @@ control after the step.
 | 4.8 | Plan changed in flight (new upload, then out of GUIDED and back) | "Plan changed", the new plan starts | |
 | 4.9 | Reversal (teardrop), calm, with room | ~435 m out from the waypoint, within ~20 m of the path (SITL 19 m). Check the fence and line of sight first | |
 | 4.10 | Teardrop in wind | Up to ~720 m out, within ~36 m (SITL, 8 m/s) | |
-| 4.11 | RC loss in GUIDED, high up | RTL about 5 s after the loss; FMS: "Not GUIDED: FMS only watches" | |
+| 4.11 | Speed changes: a leg at a slow speed (e.g. 16 m/s), then a turn onto a fast one (e.g. 28 m/s), within `AIRSPEED_MIN`..`MAX` | "airspeeds: ..." when the plan loads, no "refused"; slows down within 1 m/s in ~13 s, speeds up in ~11 s (SITL); the speed-up turn within ~20 m (SITL 18 m); cruise again after leaving GUIDED | |
+| 4.12 | RC loss in GUIDED, high up | RTL about 5 s after the loss; FMS: "Not GUIDED: FMS only watches" | |
 
 Not to provoke in flight, checked in SITL only: position lost (the FMS stops commanding after 2 s,
 ArduPlane keeps the last targets), a ground station lost (`FS_GCS_ENABL`).

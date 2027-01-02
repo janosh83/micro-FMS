@@ -30,6 +30,8 @@ pub struct Nav {
 pub struct Output {
     pub lateral: Guidance,
     pub vertical: vnav::Target,
+    /// Airspeed from the mission, `None` if it sets none: then none is commanded.
+    pub airspeed_mps: Option<f64>,
 }
 
 /// An `enum` whose variants carry data, unlike Python's `Enum`: each phase holds exactly what it
@@ -144,6 +146,10 @@ impl Fms {
             Some(arc) => route.with_entry_turn(arc),
             None => route,
         };
+        let speeds = std::iter::once(None)
+            .chain(self.plan.iter().map(|wp| wp.speed_mps))
+            .collect();
+        let route = route.with_speeds(speeds);
         // Same indices as the route's waypoints: the start point has no altitude constraint.
         let altitudes = std::iter::once(None)
             .chain(self.plan.iter().map(|wp| wp.alt_m))
@@ -164,11 +170,16 @@ impl Fms {
     pub fn update(&mut self, nav: Nav, in_control: bool) -> Option<Output> {
         let tuning = self.tuning;
         let groundspeed = nav.ground.speed_mps();
+        // Borrowing one field while `self.phase` is borrowed below is fine: Rust tracks the
+        // fields of `self` separately (it would not through a method like `self.plan()`).
+        let plan = &self.plan;
         match &mut self.phase {
             Phase::Standby => None,
+            // The hold is flown at the last leg's speed.
             Phase::Hold { orbit, vnav } => Some(Output {
                 lateral: guide_orbit(*orbit, nav, &tuning),
                 vertical: vnav.update(&[], nav.alt_m, groundspeed, &tuning),
+                airspeed_mps: plan.last().and_then(|wp| wp.speed_mps),
             }),
             Phase::Enroute { route, vnav } => {
                 let lateral = if in_control {
@@ -179,7 +190,14 @@ impl Fms {
                 if let Some(lateral) = lateral {
                     let ahead = route.distances_ahead(nav.position, nav.ground, nav.wind);
                     let vertical = vnav.update(&ahead, nav.alt_m, groundspeed, &tuning);
-                    return Some(Output { lateral, vertical });
+                    // The route's points are the start, then the plan: the active leg ends at
+                    // plan waypoint `active_leg`, whose speed it is flown at.
+                    let airspeed_mps = plan.get(route.active_leg()).and_then(|wp| wp.speed_mps);
+                    return Some(Output {
+                        lateral,
+                        vertical,
+                        airspeed_mps,
+                    });
                 }
                 if !in_control {
                     return None;
@@ -270,6 +288,7 @@ mod tests {
                 lon: 16.0,
             },
             alt_m: Some(80.0),
+            speed_mps: None,
         }]
     }
 

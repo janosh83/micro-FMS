@@ -20,7 +20,13 @@ use crate::lnav::{self, GRAVITY, Point, Velocity};
 /// How the simulated plane responds.
 #[derive(Debug, Clone, Copy)]
 pub struct Model {
+    /// Cruise airspeed: flown when none is commanded (ArduPlane's `AIRSPEED_CRUISE`).
     pub airspeed_mps: f64,
+    /// Time constant of the airspeed following its target (TECS), and the fastest it speeds up
+    /// and slows down: slowing down is by drag alone, so slower.
+    pub speed_time_s: f64,
+    pub speed_up_max_mps2: f64,
+    pub slow_down_max_mps2: f64,
     /// ArduPlane's `GUIDED_P`, centidegrees of bank per radian of course error.
     pub heading_gain: f64,
     /// The bank limit the FMS sends (`max_bank_deg` in `fms.toml`).
@@ -47,6 +53,11 @@ impl Default for Model {
     fn default() -> Self {
         Model {
             airspeed_mps: 22.0,
+            // Fitted to SITL (docs/testing.md, "Speed"): 22 -> 16 m/s within 1 m/s after 13 s,
+            // 16 -> 28 m/s after 10.6 s; the model gives 12.6 s and 11.4 s.
+            speed_time_s: 2.0,
+            speed_up_max_mps2: 1.0,
+            slow_down_max_mps2: 0.4,
             heading_gain: 5000.0,
             max_bank_deg: 30.0,
             roll_time_s: 1.0,
@@ -66,6 +77,8 @@ pub struct Targets {
     pub alt_m: f64,
     /// The bank limit sent with the course.
     pub max_bank_deg: f64,
+    /// The airspeed commanded, if any; cruise otherwise.
+    pub airspeed_mps: Option<f64>,
 }
 
 /// The simulated plane's state.
@@ -77,14 +90,15 @@ pub struct Plane {
     /// Positive = right wing down.
     pub bank_deg: f64,
     pub alt_m: f64,
+    pub airspeed_mps: f64,
     /// The air's velocity.
     pub wind: Velocity,
 }
 
 impl Plane {
     /// Velocity over the ground: through the air along the heading, plus the wind.
-    pub fn ground(&self, model: &Model) -> Velocity {
-        let air = Velocity::towards(self.heading_deg, model.airspeed_mps);
+    pub fn ground(&self) -> Velocity {
+        let air = Velocity::towards(self.heading_deg, self.airspeed_mps);
         Velocity {
             north_mps: air.north_mps + self.wind.north_mps,
             east_mps: air.east_mps + self.wind.east_mps,
@@ -92,10 +106,10 @@ impl Plane {
     }
 
     /// What the FMS would be told.
-    pub fn nav(&self, model: &Model) -> Nav {
+    pub fn nav(&self) -> Nav {
         Nav {
             position: self.position,
-            ground: self.ground(model),
+            ground: self.ground(),
             wind: self.wind,
             alt_m: self.alt_m,
         }
@@ -103,7 +117,7 @@ impl Plane {
 
     /// Moves the plane on by `dt_s`, flying `targets` (the last ones sent, if any).
     pub fn step(&mut self, targets: Option<Targets>, model: &Model, dt_s: f64) {
-        let ground = self.ground(model);
+        let ground = self.ground();
         let (bank_cmd, alt_target) = match targets {
             Some(t) => {
                 // Course error in radians, -pi..pi, against the track over the ground.
@@ -115,7 +129,6 @@ impl Plane {
             // Nothing commanded yet: wings level, same altitude.
             None => (0.0, self.alt_m),
         };
-        // First-order lag, like `x += (target - x) * dt / tau` in a Python loop.
         // First-order lag, like `x += (target - x) * dt / tau` in a Python loop, at most at the
         // roll rate limit, and never past the command.
         let error = bank_cmd - self.bank_deg;
@@ -128,12 +141,20 @@ impl Plane {
             change
         };
         let turn_rate_rad =
-            GRAVITY * self.bank_deg.to_radians().tan() / model.airspeed_mps * model.turn_efficiency;
+            GRAVITY * self.bank_deg.to_radians().tan() / self.airspeed_mps * model.turn_efficiency;
         self.heading_deg = lnav::wrap_360(self.heading_deg + turn_rate_rad.to_degrees() * dt_s);
 
         let climb = ((alt_target - self.alt_m) / model.alt_time_s)
             .clamp(-model.sink_max_mps, model.climb_max_mps);
         self.alt_m += climb * dt_s;
+
+        // Outside GUIDED, or with no speed commanded, the cruise airspeed.
+        let speed_target = targets
+            .and_then(|t| t.airspeed_mps)
+            .unwrap_or(model.airspeed_mps);
+        let accel = ((speed_target - self.airspeed_mps) / model.speed_time_s)
+            .clamp(-model.slow_down_max_mps2, model.speed_up_max_mps2);
+        self.airspeed_mps += accel * dt_s;
 
         // The ground velocity from before the heading changed: fine for steps of 50 ms.
         let distance = ground.speed_mps() * dt_s;
@@ -161,11 +182,11 @@ const STEPS_PER_TICK: usize = 10;
 /// Engages the FMS (the pilot selecting GUIDED) and flies for `duration_s`, in control all the
 /// time. Returns one sample per FMS cycle.
 pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> Vec<Sample> {
-    fms.engage(Some(plane.nav(model)));
+    fms.engage(Some(plane.nav()));
     let ticks = (duration_s / (DT_S * STEPS_PER_TICK as f64)).round() as usize;
     let mut samples = Vec::with_capacity(ticks);
     for tick in 0..ticks {
-        let nav = plane.nav(model);
+        let nav = plane.nav();
         let output = fms.update(nav, true);
         samples.push(Sample {
             t_s: tick as f64 * DT_S * STEPS_PER_TICK as f64,
@@ -182,6 +203,7 @@ pub fn fly(fms: &mut Fms, mut plane: Plane, model: &Model, duration_s: f64) -> V
             course_deg: o.lateral.course_deg,
             alt_m: o.vertical.alt_m,
             max_bank_deg: model.max_bank_deg,
+            airspeed_mps: o.airspeed_mps,
         });
         for _ in 0..STEPS_PER_TICK {
             plane.step(targets, model, DT_S);
@@ -214,6 +236,7 @@ mod tests {
         Waypoint {
             point: lnav::destination(HOME, bearing_deg, dist_m),
             alt_m: Some(alt_m),
+            speed_mps: None,
         }
     }
 
@@ -234,6 +257,7 @@ mod tests {
             heading_deg: 0.0,
             bank_deg: 0.0,
             alt_m: 50.0,
+            airspeed_mps: Model::default().airspeed_mps,
             wind,
         }
     }
@@ -347,6 +371,7 @@ mod tests {
         let end = Waypoint {
             point: lnav::destination(corner.point, change_deg, 1500.0),
             alt_m: Some(50.0),
+            speed_mps: None,
         };
         let next = Leg {
             from: corner.point,
@@ -457,6 +482,7 @@ mod tests {
         let at = |p: Point| Waypoint {
             point: p,
             alt_m: Some(80.0),
+            speed_mps: None,
         };
         let wp1 = lnav::destination(home, 120.0, 1400.0);
         let wp2 = lnav::destination(home, 120.0, 300.0);
@@ -470,6 +496,7 @@ mod tests {
             heading_deg: 120.0,
             bank_deg: 0.0,
             alt_m: 41.0,
+            airspeed_mps: model.airspeed_mps,
             wind,
         };
         let samples = fly(&mut fms, start, model, 480.0);
@@ -546,6 +573,7 @@ mod tests {
         let wp2 = Waypoint {
             point: lnav::destination(wp1.point, then_deg, 1500.0),
             alt_m: Some(to_m),
+            speed_mps: None,
         };
         let leg = Leg {
             from: HOME,
@@ -710,5 +738,63 @@ mod tests {
             );
             assert!(d.lowest_m > min_m, "{name}: down to {:.1} m", d.lowest_m);
         }
+    }
+
+    /// North 1500 m at cruise, on north 1500 m at 16 m/s, then right 90° for 1500 m at 28 m/s.
+    #[test]
+    fn speed_changes() {
+        let at = |mut w: Waypoint, speed: Option<f64>| {
+            w.speed_mps = speed;
+            w
+        };
+        let wp2 = wp(0.0, 3000.0, 50.0);
+        let wp3 = Waypoint {
+            point: lnav::destination(wp2.point, 90.0, 1500.0),
+            ..wp2
+        };
+        let mut fms = Fms::new(Tuning::default());
+        fms.set_plan(vec![
+            at(wp(0.0, 1500.0, 50.0), None),
+            at(wp2, Some(16.0)),
+            at(wp3, Some(28.0)),
+        ]);
+        let samples = fly(&mut fms, plane(Velocity::CALM), &Model::default(), 260.0);
+        let commanded = |leg: usize| -> Vec<Option<f64>> {
+            samples
+                .iter()
+                .filter(|s| s.leg.is_some_and(|(l, _)| l == leg))
+                .filter_map(|s| s.output.map(|o| o.airspeed_mps))
+                .collect()
+        };
+        // Leg 1 at cruise: nothing commanded; then each leg's speed, the hold at the last.
+        assert!(commanded(1).iter().all(|c| c.is_none()));
+        assert!(commanded(2).iter().all(|&c| c == Some(16.0)));
+        assert!(commanded(3).iter().all(|&c| c == Some(28.0)));
+        let hold: Vec<&Sample> = samples.iter().filter(|s| s.phase == "HOLD").collect();
+        assert!(
+            hold.iter()
+                .all(|s| s.output.unwrap().airspeed_mps == Some(28.0))
+        );
+
+        // The plane slows down on leg 2, speeds up through the corner.
+        let speed_at_end_of = |leg: usize| {
+            samples
+                .iter()
+                .rfind(|s| s.leg == Some((leg, false)))
+                .map(|s| s.nav.ground.speed_mps())
+                .unwrap()
+        };
+        let slow = speed_at_end_of(2);
+        let fast = speed_at_end_of(3);
+        let turn = max_cross_track_m(samples.iter().filter(|s| s.leg == Some((3, true))));
+        let leg2 = max_cross_track_m(samples.iter().filter(|s| s.leg == Some((2, false))));
+        println!(
+            "speeds: end of leg 2 {slow:.1} m/s, end of leg 3 {fast:.1} m/s, leg 2 within {leg2:.1} m, \
+             90° turn speeding up 16 -> 28 m/s within {turn:.1} m"
+        );
+        assert!((slow - 16.0).abs() < 0.5, "{slow:.1} m/s");
+        assert!((fast - 28.0).abs() < 0.5, "{fast:.1} m/s");
+        // Flown: 14.9 m (SITL 18.3 m). Planned for the 16 m/s it had when the turn started, 50 m.
+        assert!(turn < 20.0, "{turn:.1} m off in the turn");
     }
 }

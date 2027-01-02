@@ -69,6 +69,7 @@
   <section><h2>VNAV</h2>
     <div class="row"><span>Mode</span><span class="v" id="vmode">—</span></div>
     <div class="row"><span>Target alt</span><span class="v big" id="valt">—</span></div>
+    <div class="row"><span>Airspeed cmd</span><span class="v" id="spd">—</span></div>
   </section>
   <section><h2>AIRCRAFT</h2>
     <div class="row"><span>Altitude</span><span class="v" id="alt">—</span></div>
@@ -140,6 +141,8 @@ function updatePanel(s) {
   $("rem").textContent = l ? fmt(l.remaining_m, 0, " m") : "—";
   $("vmode").textContent = v ? v.mode : "—";
   $("valt").textContent = v ? fmt(v.target_alt_m, 0, " m") : "—";
+  // No speed in the mission: ArduPlane flies its own cruise airspeed.
+  $("spd").textContent = !v ? "—" : s.airspeed_cmd_mps === null ? "cruise" : fmt(s.airspeed_cmd_mps, 0, " m/s");
   $("alt").textContent = a ? fmt(a.alt_m, 0, " m") : "—";
   $("gs").textContent = a ? fmt(a.groundspeed_mps, 1, " m/s") : "—";
   $("trk").textContent = a ? deg3(a.track_deg) : "—";
@@ -149,7 +152,8 @@ function updatePanel(s) {
   age.style.color = a && a.age_s > 2 ? "var(--red)" : "";
 
   $("plan").innerHTML = s.plan.length === 0 ? "no waypoints" : s.plan.map((p, i) =>
-    `<div class="row"><span>WP${i + 1}</span><span>${p.alt_m === null ? "—" : p.alt_m.toFixed(0) + " m"}</span></div>`).join("");
+    `<div class="row"><span>WP${i + 1}</span><span>${p.alt_m === null ? "—" : p.alt_m.toFixed(0) + " m"}` +
+    `${p.speed_mps === null ? "" : " · " + p.speed_mps.toFixed(0) + " m/s"}</span></div>`).join("");
 
   $("log").innerHTML = s.log.length === 0 ? "—" : s.log.slice().reverse().map((e) =>
     `<div><span class="t">${new Date(e.unix_ms).toLocaleTimeString()}</span>` +

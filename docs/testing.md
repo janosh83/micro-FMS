@@ -309,3 +309,23 @@ log (`src/compare.rs`). Unchanged code:
 At 1x exact. Faster, the differences are all in turns: a tick used the position report before or
 after the original's (10 Hz), about 5°/s × 0.1 s. (`fms-0007` has no commands: not in GUIDED.)
 
+## Speed
+
+Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at
+16 m/s to WP2, a 90° right turn, 1500 m at 28 m/s to WP3, as `DO_CHANGE_SPEED` items before WP2 and
+WP3. The FMS noted "airspeeds: 16 m/s to WP2, then 28 m/s to WP3". All 390 speed commands were
+accepted. ArduPlane's airspeed (`VFR_HUD`):
+
+| Change | Halfway | Within 1 m/s | Then |
+|---|---|---|---|
+| 22 → 16 m/s | 7.0 s | 13.0 s | 15.9-16.1 m/s |
+| 16 → 28 m/s | 6.6 s | 10.6 s | 27.9-28.2 m/s |
+
+Slowing down is slower: drag alone, at about 0.4 m/s². The simulator's speed model is fitted to
+this (time constant 2 s, at most +1.0 and -0.4 m/s²: 12.6 s and 11.4 s to within 1 m/s).
+
+Off the path: 1.2 m on the slow leg; the speed-up turn and the leg after it within 18.3 m. In an
+earlier flight (`fms-0026.tlog`) the turn was planned for the 16 m/s the plane had when it started:
+38.5 m. The simulator showed the same (50 m, now 14.9 m): turns onto a faster leg are now planned
+for its speed.
+
