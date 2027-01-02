@@ -20,6 +20,9 @@ SITL on the Mac, the real Pi connected to it through an SSH tunnel (done once, `
 | Check | Expected | Result |
 |-------|----------|--------|
 | `./deploy.sh` builds and runs on the Pi | FMS starts, finds the aircraft | |
+| `./deploy.sh --service`, then a reboot of the Pi | `journalctl -u fms` shows the FMS started at boot and found the aircraft | Done with SITL through a tunnel, 2027-01-02: started 9 s into the boot |
+| `pkill -9 fms` with a route flown in GUIDED | Back 2 s later: "GUIDED: FMS is steering", the route starts again from waypoint 1 | Done with SITL, 2027-01-02: first command 3.1 s after the kill |
+| `fms.env` set to the flight controller's port (`serial:/dev/serial0:921600`), UART enabled (`raspi-config`: serial login shell off, hardware on) | "Aircraft found" in `journalctl -u fms` | |
 | A route flown in SITL from the Pi | Same as on the Mac | |
 | CDU reached from a phone on the Pi's network | Map, modes and log update twice a second; the flight plan table and the BATTERY section fit the screen | |
 

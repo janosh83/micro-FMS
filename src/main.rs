@@ -65,6 +65,10 @@ const REPLAY_PREFIX: &str = "replay:";
 /// clock time: a mission download timed out and half the ticks saw another position. 50x differed
 /// from real time in one tick of 179.
 const MAX_SPEED: f64 = 100.0;
+/// Exit code for a command line or settings file that cannot be used. Apart from the others (1),
+/// so the systemd service does not restart the FMS on it (`RestartPreventExitStatus`): settings
+/// that are wrong stay wrong, and must never fly.
+const SETTINGS_ERROR: u8 = 2;
 
 /// Reads the settings file. A file named on the command line must exist; the default one may be
 /// missing, and then the built-in defaults are used. Anything else wrong with it stops the FMS.
@@ -170,7 +174,14 @@ fn take_speed(args: &mut Vec<String>) -> Result<f64> {
 /// A `main` that returns `Result` prints an error with `Debug`, like `repr()` in Python: quoted,
 /// with `\n` for line breaks. So `main` prints it with `Display` itself.
 fn main() -> ExitCode {
-    match run() {
+    let setup = match setup() {
+        Ok(setup) => setup,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::from(SETTINGS_ERROR);
+        }
+    };
+    match run(setup) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -179,18 +190,40 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+/// What the command line and the settings file ask for.
+struct Setup {
+    address: String,
+    speed: f64,
+    settings: config::Settings,
+}
+
+/// Reads the command line and the settings, before anything starts.
+fn setup() -> Result<Setup> {
     // `skip(1)` drops the program name, like `sys.argv[1:]`.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let speed = take_speed(&mut args)?;
     let mut args = args.into_iter();
     let address = args.next().unwrap_or_else(|| DEFAULT_ADDRESS.to_string());
-    let replay_path = address.strip_prefix(REPLAY_PREFIX);
     // Checked before anything starts: a fast clock in flight would make every timeout wrong.
-    if replay_path.is_none() && speed != 1.0 {
+    if !address.starts_with(REPLAY_PREFIX) && speed != 1.0 {
         return Err("--speed is only for a replay (replay:FILE)".into());
     }
     let settings = load_settings(args.next().as_deref())?;
+    Ok(Setup {
+        address,
+        speed,
+        settings,
+    })
+}
+
+fn run(setup: Setup) -> Result<()> {
+    // Destructuring: takes the struct apart into its fields, like `a, b, c = t` in Python.
+    let Setup {
+        address,
+        speed,
+        settings,
+    } = setup;
+    let replay_path = address.strip_prefix(REPLAY_PREFIX);
     // Started first, so the page answers (showing "no aircraft") while we wait for one.
     let (web_tx, web_rx) = tokio::sync::watch::channel(web::Snapshot::default());
     web::start(settings.web_address.clone(), web_rx);

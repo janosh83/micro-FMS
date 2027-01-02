@@ -294,11 +294,36 @@ docker compose run --rm pi bash
 ### Real Pi
 
 ```sh
-./deploy.sh [HOST] [--config]  # build and copy to ~/fms on the Pi (default host "fms")
+./deploy.sh [HOST] [--config] [--service]  # build and copy to ~/fms on the Pi (default host "fms")
 ```
 
 `deploy.sh` copies `fms.toml` only if the Pi has none (tuning edited at the field is kept), or
-when given `--config`. Restart the FMS afterwards.
+when given `--config`; the same for `fms.env` (below), without a way to replace it. If the FMS
+runs as a service, it restarts it with the new binary; otherwise restart the FMS by hand. Not
+with the plane in the air: a restart starts the route again (see "Service").
+
+#### Service
+
+`./deploy.sh --service` (once) installs the FMS as a systemd service (`deploy/fms.service`), so it
+starts at boot, with no one logged in:
+
+- It connects to `FMS_ADDRESS` in `~/fms/fms.env` (`serial:/dev/serial0:921600` to begin with:
+  set the flight controller's port baud rate), with `~/fms/fms.toml`, logging to `~/fms/logs`.
+- A crash or a lost link: it starts again 2 s later, without ever giving up. It never changes
+  the flight mode, so it takes over only if the pilot has GUIDED selected, and then it starts
+  the route again from waypoint 1 (SITL: killed on leg 4, back in command 2 s later, turning
+  back to waypoint 1). The plane flies its last heading in between.
+- A command line or `fms.toml` that cannot be used (exit code 2) stops it for good: wrong
+  settings must never fly. `systemctl status fms` then says "failed"; fix the file and
+  `sudo systemctl restart fms`.
+
+```sh
+journalctl -u fms -f                 # its console (the Pi's user is in group adm)
+sudo systemctl restart fms           # after editing fms.toml or fms.env
+sudo systemctl disable --now fms     # stop it, and not at boot either
+```
+
+Run it by hand (below) only with the service stopped: both would use the serial port.
 
 Against SITL on the Mac, through an SSH tunnel:
 

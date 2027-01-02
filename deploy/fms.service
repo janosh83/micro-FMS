@@ -1,0 +1,31 @@
+# systemd service for the FMS on the Pi. Installed by `./deploy.sh --service`, which fills in
+# @USER@ and @HOME@ (the Pi's login user) and copies it to /etc/systemd/system/fms.service.
+#
+#   journalctl -u fms -f           # the FMS's console
+#   sudo systemctl restart fms     # after changing fms.toml or fms.env
+#   sudo systemctl disable --now fms   # stop it, and do not start at boot
+
+[Unit]
+Description=micro-FMS flight management system
+# Never give up restarting (the default stops after 5 starts in 10 s): a stopped FMS leaves the
+# plane on its last heading.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=@USER@
+# fms.toml and the flight logs (log_dir) are relative to this.
+WorkingDirectory=@HOME@/fms
+# FMS_ADDRESS: the connection to the flight controller.
+EnvironmentFile=@HOME@/fms/fms.env
+ExecStart=@HOME@/fms/fms ${FMS_ADDRESS} fms.toml
+# A crash or a lost link: started again 2 s later. It never changes the flight mode itself, so
+# it takes over again only if the pilot has GUIDED selected.
+Restart=always
+RestartSec=2
+# Exit code 2: the command line or fms.toml cannot be used. Restarting would not fix that, and
+# settings that are wrong must never fly: it stays stopped, see `journalctl -u fms`.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

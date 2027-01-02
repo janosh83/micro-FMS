@@ -477,3 +477,30 @@ earlier flight (`fms-0026.tlog`) the turn was planned for the 16 m/s the plane h
 38.5 m. The simulator showed the same (50 m, now 14.9 m): turns onto a faster leg are now planned
 for its speed.
 
+## systemd service
+
+2027-01-02, on a stand-in for the Pi: Debian trixie arm64 in Docker with systemd as PID 1 and
+sshd, on SITL's network (`FMS_ADDRESS=tcpout:sitl:5760`), reached by `deploy.sh` through an SSH
+config of its own. The real Pi was not reachable.
+
+| Case | Result |
+|---|---|
+| `./deploy.sh fakepi --service` | Unit installed with the Pi's user and home filled in, enabled, started; found SITL |
+| `kill -9` on the ground | Restarted 2 s later, reconnected to SITL (which takes a new client) |
+| `kill -9` in GUIDED on leg 4 of 6 | Restarted 2 s later: "GUIDED: FMS is steering", "Route started: left turn 135° onto direct to waypoint 1": the route's progress is lost |
+| `fms.toml` unusable, restart | Exit 2, `NRestarts=0`, "failed"; started again once fixed |
+| Reboot (container restarted) | Started at boot, found SITL |
+| `./deploy.sh fakepi` with the service running | fms.toml and fms.env kept, service restarted with the new binary |
+
+Without D-Bus (not in the first stand-in; Pi OS has it) `systemctl` as the user cannot reach
+systemd: `deploy.sh`'s `systemctl is-active` needs it.
+
+Then on the real Pi (Pi OS trixie, systemd 257), connected to SITL on the Mac through
+`ssh -R 5760:127.0.0.1:5760 fms` (`FMS_ADDRESS=tcpout:127.0.0.1:5760`):
+
+| Case | Result |
+|---|---|
+| `./deploy.sh --service` | Needs a terminal: sudo asks for the Pi's password (`!` in Claude Code has none; `deploy.sh` now says so before building). Installed, found SITL |
+| Flying in GUIDED | 0.4% CPU, 3.8 MB memory |
+| `pkill -9 fms` in GUIDED on leg 4 | Restarted 2 s later, first command 3.1 s after the kill; route from waypoint 1 again ("left turn 136°") |
+| `sudo reboot` | Pi up at 17:02:06, FMS started 17:02:15; no tunnel yet, so "Connection refused" and a restart every 2 s (8 times) until it came back: aircraft found 17:02:34. So also when the flight controller powers up after the Pi |

@@ -76,6 +76,8 @@ plane: keep its expected values in step when SITL or simulator results change.
 - Positions are ignored until `GPS_RAW_INT.fix_type >= 3`. Before that SITL reports lat/lon near,
   not exactly, 0,0.
 - `main` prints errors with `Display` (a `main` returning `Result` would print `Debug`).
+  Exit code 2 (`SETTINGS_ERROR`) for a command line or `fms.toml` that cannot be used, 1 for
+  the rest: the systemd service restarts on anything but 2 (`RestartPreventExitStatus`).
 
 ## Formulas
 
@@ -132,7 +134,8 @@ In progress (branch `predictions`): step 8, predictions, advisory only (never ch
 Candidates next:
 
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.
-- `systemd` service on the Pi.
+- Resume the route after a restart (the service restarts a crashed FMS in 2 s, which then flies
+  back to waypoint 1): e.g. from the leg the aircraft is on, or saved progress.
 - More phases, CDU input (decide access first).
 
 Flight order: FMS on the Pi with the plane simulated, then ArduPilot alone, then the FMS, at a safe
@@ -235,5 +238,5 @@ cargo run -- replay:logs/fms-0001.tlog         # play a flight log back in real 
 cargo run -- replay:logs/fms-0001.tlog --speed 10   # ... ten times as fast (at most 100)
 docker compose exec sitl mavproxy.py --master tcp:127.0.0.1:5762   # arm, takeoff, set modes
 docker compose run --rm build && docker compose up                 # SITL + FMS on the simulated Pi
-./deploy.sh [HOST] [--config]                  # build and copy to the real Pi
+./deploy.sh [HOST] [--config] [--service]      # build and copy to the real Pi; --service installs it
 ```
