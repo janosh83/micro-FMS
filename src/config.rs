@@ -3,6 +3,7 @@
 //! A file that cannot be read, does not parse or holds unusable values is an error: the FMS
 //! must not fly on settings that were not what the pilot meant. Keys left out take the defaults.
 
+use crate::predict::BatterySettings;
 use crate::route::Tuning;
 use serde::Deserialize;
 use std::fmt;
@@ -21,6 +22,8 @@ pub struct Settings {
     pub log_dir: String,
     /// The `[tuning]` table.
     pub tuning: Tuning,
+    /// The `[battery]` table.
+    pub battery: BatterySettings,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             web_address: "0.0.0.0:8080".to_string(),
             log_dir: "logs".to_string(),
             tuning: Tuning::default(),
+            battery: BatterySettings::default(),
         }
     }
 }
@@ -125,6 +129,12 @@ impl Settings {
         check("tuning.sink_limit_mps", t.sink_limit_mps, 0.5, 20.0);
         check("tuning.climb_limit_mps", t.climb_limit_mps, 0.5, 20.0);
         check("tuning.min_alt_m", t.min_alt_m, 0.0, 500.0);
+        check(
+            "battery.cruise_current_a",
+            self.battery.cruise_current_a,
+            0.1,
+            300.0,
+        );
         if let Err(e) = self.web_address.parse::<std::net::SocketAddr>() {
             problems.push(format!(
                 "web_address = \"{}\" is not address:port ({e})",

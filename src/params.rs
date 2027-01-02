@@ -23,6 +23,8 @@
 //! - `AIRSPEED_CRUISE` is flown where the mission sets no speed; `MAV_CMD_GUIDED_CHANGE_SPEED`
 //!   fails outside `AIRSPEED_MIN`..`AIRSPEED_MAX`, and the plane keeps its speed. Before 4.5
 //!   they were `TRIM_ARSPD_CM` (in cm/s), `ARSPD_FBW_MIN` and `ARSPD_FBW_MAX`.
+//! - `BATT_MONITOR` 0 = no battery monitor (no `BATTERY_STATUS` worth having); `BATT_CAPACITY`
+//!   is the pack's capacity in mAh, 0 if not set.
 
 use crate::clock::Clock;
 use crate::link::{Result, exchange};
@@ -86,6 +88,15 @@ pub struct Params {
     pub failsafe: Failsafe,
     pub guided: Guided,
     pub airspeed: Airspeed,
+    pub battery: Battery,
+}
+
+/// The first battery monitor's settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Battery {
+    pub monitor: Option<i32>,
+    /// `None` if not read or not set (0).
+    pub capacity_mah: Option<f32>,
 }
 
 /// The `fms.toml` values that mirror a parameter, to compare with it.
@@ -176,6 +187,13 @@ pub fn read(
         min_mps: lookup(&["AIRSPEED_MIN", "ARSPD_FBW_MIN"])?.value(),
         max_mps: lookup(&["AIRSPEED_MAX", "ARSPD_FBW_MAX"])?.value(),
     };
+    let battery = Battery {
+        // Not `int(..)`: that closure borrows `lookup` for as long as it is used, and using it
+        // here would stretch that over every `lookup(..)` call above.
+        monitor: lookup(&["BATT_MONITOR"])?.value().map(|v| v.round() as i32),
+        // `filter` keeps the value only if the test passes: 0 means "not set".
+        capacity_mah: lookup(&["BATT_CAPACITY"])?.value().filter(|&c| c > 0.0),
+    };
     if !answered {
         return Err("no reply from the aircraft".into());
     }
@@ -183,6 +201,7 @@ pub fn read(
         failsafe,
         guided,
         airspeed,
+        battery,
     })
 }
 
@@ -359,6 +378,26 @@ pub fn check_airspeed(a: &Airspeed) -> Check {
         number(a.cruise_mps),
         number(a.min_mps),
         number(a.max_mps)
+    );
+    Check { summary, warnings }
+}
+
+/// The battery: a summary, and warnings if the predictions cannot say what is left.
+pub fn check_battery(b: &Battery) -> Check {
+    let mut warnings = Vec::new();
+    if b.monitor == Some(0) {
+        warnings
+            .push("BATT_MONITOR = 0: no battery monitor, so no battery predictions".to_string());
+    } else if b.capacity_mah.is_none() {
+        warnings.push(
+            "BATT_CAPACITY not read or 0: the charge used is predicted, not what is left"
+                .to_string(),
+        );
+    }
+    let summary = format!(
+        "Battery: monitor {}, capacity {} mAh",
+        b.monitor.map_or("?".to_string(), |m| m.to_string()),
+        b.capacity_mah.map_or("?".to_string(), |c| c.to_string())
     );
     Check { summary, warnings }
 }
@@ -564,6 +603,26 @@ mod tests {
         let unknown = check_airspeed(&Airspeed::default());
         assert_eq!(unknown.summary, "Airspeed: cruise ? m/s, range ?-? m/s");
         assert!(unknown.warnings[0].starts_with("AIRSPEED_CRUISE not read"));
+    }
+
+    #[test]
+    fn the_battery_is_summed_up() {
+        // SITL: an analog monitor, 3300 mAh.
+        let sitl = Battery {
+            monitor: Some(4),
+            capacity_mah: Some(3300.0),
+        };
+        let check = check_battery(&sitl);
+        assert!(check.warnings.is_empty());
+        assert_eq!(check.summary, "Battery: monitor 4, capacity 3300 mAh");
+        let none = check_battery(&Battery {
+            monitor: Some(0),
+            capacity_mah: None,
+        });
+        assert!(none.warnings[0].starts_with("BATT_MONITOR = 0"), "{none:?}");
+        let unknown = check_battery(&Battery::default());
+        assert_eq!(unknown.summary, "Battery: monitor ?, capacity ? mAh");
+        assert!(unknown.warnings[0].starts_with("BATT_CAPACITY not read"));
     }
 
     #[test]

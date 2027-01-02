@@ -10,7 +10,7 @@
 //! Each phase carries its own VNAV, so altitude is commanded alongside the course.
 
 use crate::lnav::{self, Guidance, Orbit, Point, Velocity};
-use crate::predict::{self, Prediction, VerticalStart};
+use crate::predict::{self, Energy, Prediction, VerticalStart};
 use crate::route::{Route, Tuning, Waypoint};
 use crate::vnav::{self, Vnav};
 
@@ -99,6 +99,8 @@ pub struct Fms {
     /// True airspeed per equivalent airspeed (`predict::AirspeedRatio`): ArduPlane's airspeeds
     /// are equivalent, the predictions need true ones. 1 until measured.
     airspeed_ratio: f64,
+    /// The battery now, for the predictions; `None` while `BATTERY_STATUS` has not said.
+    energy: Option<Energy>,
 }
 
 impl Fms {
@@ -109,6 +111,7 @@ impl Fms {
             tuning,
             cruise_mps: None,
             airspeed_ratio: 1.0,
+            energy: None,
         }
     }
 
@@ -123,6 +126,11 @@ impl Fms {
     /// The aircraft's cruise airspeed, for the predictions; `None` if it could not be read.
     pub fn set_cruise_airspeed(&mut self, cruise_mps: Option<f64>) {
         self.cruise_mps = cruise_mps;
+    }
+
+    /// The battery now, for the predictions.
+    pub fn set_energy(&mut self, energy: Option<Energy>) {
+        self.energy = energy;
     }
 
     /// True airspeed per equivalent airspeed, as measured, for the predictions.
@@ -227,12 +235,12 @@ impl Fms {
             alt_m: nav.alt_m,
             tuning: self.tuning,
         };
-        Some(predict::predict(
-            &path,
-            airspeed_on_leg,
-            nav.wind,
-            Some(vertical),
-        ))
+        let prediction = predict::predict(&path, airspeed_on_leg, nav.wind, Some(vertical));
+        // `match` on the battery: with it if known, as it is otherwise.
+        Some(match self.energy {
+            Some(energy) => prediction.with_energy(energy),
+            None => prediction,
+        })
     }
 
     /// The waypoints ahead whose altitude the aircraft is predicted to miss by more than

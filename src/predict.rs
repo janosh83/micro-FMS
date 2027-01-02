@@ -10,10 +10,15 @@
 //! aircraft follows its targets as ArduPlane does (approaching them with a time constant, at
 //! most at the climb and sink limits: the simulator's model, fitted to SITL). Climbing and
 //! descending are taken not to change the groundspeed.
+//!
+//! Battery: the charge used so far (`BATTERY_STATUS`) plus the current in level flight for the
+//! time ahead. Climbs take more and descents less: over a route they partly even out, but a
+//! route that is mostly climb is predicted short of what it takes.
 
 use crate::lnav::{self, Point, Velocity};
 use crate::route::{PathAhead, Segment, Tuning};
 use crate::vnav::{Mode, Vnav};
+use serde::Deserialize;
 
 /// The altitude is flown ahead in steps of this, or longer ones for a very long prediction, so
 /// there are never more than `MAX_VERTICAL_STEPS` (2 hours at 0.5 s; a slow groundspeed against
@@ -41,6 +46,75 @@ const RATIO_RANGE: std::ops::RangeInclusive<f64> = 0.85..=1.25;
 /// The first this many samples are simply averaged; after that each new one counts this much,
 /// so the ratio follows the last minute or so (one sample a second).
 const RATIO_SAMPLES: u32 = 60;
+
+/// The current is averaged over about this many samples, one a second: two minutes, as it
+/// changes with every gust and turn.
+const CURRENT_SAMPLES: u32 = 120;
+
+/// The `[battery]` table of `fms.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BatterySettings {
+    /// Current in level flight at cruise, A: used until it is measured in flight.
+    pub cruise_current_a: f64,
+}
+
+impl Default for BatterySettings {
+    fn default() -> Self {
+        BatterySettings {
+            // Typical of a 1.5-2 m electric trainer on 4S at cruise; not yet measured on ours.
+            cruise_current_a: 10.0,
+        }
+    }
+}
+
+/// The current in level flight, measured: starts at the setting, then follows the samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CruiseCurrent {
+    current_a: f64,
+    samples: u32,
+}
+
+impl CruiseCurrent {
+    pub fn new(settings: BatterySettings) -> Self {
+        CruiseCurrent {
+            current_a: settings.cruise_current_a,
+            samples: 0,
+        }
+    }
+
+    /// A sample taken in level flight. The setting is dropped at the first one: a running mean,
+    /// then a moving average, as `AirspeedRatio`. True once, when the samples first fill the
+    /// average: the current is then worth noting.
+    pub fn add(&mut self, current_a: f64) -> bool {
+        let was_full = self.samples == CURRENT_SAMPLES;
+        self.samples = (self.samples + 1).min(CURRENT_SAMPLES);
+        self.current_a += (current_a - self.current_a) / f64::from(self.samples);
+        !was_full && self.samples == CURRENT_SAMPLES
+    }
+
+    pub fn current_a(&self) -> f64 {
+        self.current_a
+    }
+}
+
+/// The battery as the prediction starts from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Energy {
+    /// Charge used so far, mAh (`BATTERY_STATUS.current_consumed`).
+    pub used_mah: f64,
+    /// Current flying on, A (`CruiseCurrent`).
+    pub current_a: f64,
+    /// The battery's capacity (`BATT_CAPACITY`), if known.
+    pub capacity_mah: Option<f64>,
+}
+
+impl Energy {
+    /// Charge used by `time_s` from now. A for an hour is 1000 mAh: A·s / 3.6.
+    pub fn used_after(&self, time_s: f64) -> f64 {
+        self.used_mah + self.current_a * time_s / 3.6
+    }
+}
 
 /// The ratio of true to equivalent airspeed, measured in flight.
 ///
@@ -101,6 +175,8 @@ pub struct WaypointEta {
     /// Altitude there, where the waypoint's altitude is due (see `route::WaypointAhead`);
     /// `None` when altitudes were not predicted.
     pub alt_m: Option<f64>,
+    /// Charge used by then (abeam), mAh; `None` without `Prediction::with_energy`.
+    pub used_mah: Option<f64>,
 }
 
 /// Where a climb ends or a descent starts, along the path.
@@ -138,6 +214,29 @@ pub struct Prediction {
     pub time_s: f64,
     /// Tops of climb and descent ahead, in order; empty when altitudes were not predicted.
     pub vertical: Vec<VerticalPoint>,
+    /// The battery at the start, if known (`with_energy`).
+    pub energy: Option<Energy>,
+}
+
+impl Prediction {
+    /// The charge used at each waypoint, from the battery now.
+    pub fn with_energy(mut self, energy: Energy) -> Self {
+        for w in &mut self.waypoints {
+            w.used_mah = Some(energy.used_after(w.time_s));
+        }
+        self.energy = Some(energy);
+        self
+    }
+
+    /// Charge used at the end of the route, mAh.
+    pub fn used_mah(&self) -> Option<f64> {
+        Some(self.energy?.used_after(self.time_s))
+    }
+
+    /// Charge left at the end of the route, mAh, if the capacity is known.
+    pub fn left_mah(&self) -> Option<f64> {
+        Some(self.energy?.capacity_mah? - self.used_mah()?)
+    }
 }
 
 /// Distance and time along the path, at the end of each piece and of each step on an arc:
@@ -313,6 +412,7 @@ pub fn predict(
             time_s: profile.time_at(w.abeam_m),
             sequence_s: profile.time_at(w.sequence_m),
             alt_m: due_alt.get(i).copied(),
+            used_mah: None,
         })
         .collect();
     let (distance_m, time_s) = profile.last();
@@ -321,6 +421,7 @@ pub fn predict(
         distance_m,
         time_s,
         vertical,
+        energy: None,
     }
 }
 
@@ -640,7 +741,49 @@ mod tests {
             time_s: sequence_s,
             sequence_s,
             alt_m: Some(100.0),
+            used_mah: None,
         }
+    }
+
+    #[test]
+    fn the_cruise_current_starts_at_the_setting_then_follows_the_samples() {
+        let mut c = CruiseCurrent::new(BatterySettings::default());
+        assert_eq!(c.current_a(), 10.0);
+        assert!(!c.add(14.0));
+        assert_eq!(c.current_a(), 14.0);
+        c.add(12.0);
+        assert_eq!(c.current_a(), 13.0);
+        // After two minutes' samples, each counts 1/120; the 120th says so, once.
+        let settled: Vec<usize> = (3..=1000).filter(|_| c.add(8.0)).collect();
+        assert_eq!(settled, [120]);
+        assert!((c.current_a() - 8.0).abs() < 1e-3);
+        c.add(128.0);
+        assert!((c.current_a() - 9.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_charge_used_grows_with_the_time_ahead() {
+        let prediction = Prediction {
+            waypoints: vec![eta(1, 180.0), eta(2, 360.0)],
+            time_s: 720.0,
+            ..Prediction::default()
+        }
+        .with_energy(Energy {
+            used_mah: 500.0,
+            current_a: 10.0,
+            capacity_mah: Some(5000.0),
+        });
+        // 10 A for 3 minutes is 500 mAh.
+        let used: Vec<f64> = prediction
+            .waypoints
+            .iter()
+            .map(|w| w.used_mah.unwrap())
+            .collect();
+        assert_eq!(used, [1000.0, 1500.0]);
+        assert_eq!(prediction.used_mah(), Some(2500.0));
+        assert_eq!(prediction.left_mah(), Some(2500.0));
+        let unknown = Prediction::default();
+        assert_eq!((unknown.used_mah(), unknown.left_mah()), (None, None));
     }
 
     #[test]

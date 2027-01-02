@@ -18,8 +18,9 @@ use crate::route::Waypoint;
 use crate::sim::{Model, Plane, Targets};
 use crate::web::Snapshot;
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_ACK_DATA, COMMAND_INT_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType,
-    HEARTBEAT_DATA, MavCmd, MavMessage, MavResult, VFR_HUD_DATA, WIND_DATA,
+    BATTERY_STATUS_DATA, COMMAND_ACK_DATA, COMMAND_INT_DATA, GLOBAL_POSITION_INT_DATA,
+    GPS_RAW_INT_DATA, GpsFixType, HEARTBEAT_DATA, MavCmd, MavMessage, MavResult, VFR_HUD_DATA,
+    WIND_DATA,
 };
 use mavlink::error::{MessageReadError, MessageWriteError};
 use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkVersion};
@@ -110,6 +111,13 @@ pub struct Rig {
     /// True per equivalent airspeed in the rig's air: `VFR_HUD` reports the plane's airspeed
     /// divided by it.
     pub airspeed_ratio: f64,
+    /// The battery: A in level flight, plus this much per m/s of climb (less sinking, down to
+    /// a tenth), and the charge used so far.
+    pub cruise_current_a: f64,
+    pub current_per_climb_a: f64,
+    pub used_mah: f64,
+    /// The altitude a second ago, for the climb rate.
+    last_alt_m: f64,
     requests: Receiver<Request>,
     web: watch::Receiver<Snapshot>,
     start: Instant,
@@ -139,6 +147,8 @@ pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_
         sequence: 0,
     };
     let control = Control::new(link, me, 1, Settings::default(), requests_tx, web_tx);
+    // Read before `plane` moves into the rig.
+    let last_alt_m = plane.alt_m;
     let rig = Rig {
         plane,
         model: Model::default(),
@@ -148,6 +158,10 @@ pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_
         mission,
         params: safe_params(),
         airspeed_ratio: 1.0,
+        cruise_current_a: 12.0,
+        current_per_climb_a: 4.0,
+        used_mah: 0.0,
+        last_alt_m,
         requests,
         web,
         start: Instant::now(),
@@ -179,6 +193,10 @@ fn safe_params() -> params::Params {
             cruise_mps: Some(22.0),
             min_mps: Some(10.0),
             max_mps: Some(30.0),
+        },
+        battery: params::Battery {
+            monitor: Some(4),
+            capacity_mah: Some(5000.0),
         },
     }
 }
@@ -256,11 +274,23 @@ impl Rig {
             ..Default::default()
         });
         self.event(control, wind);
+        let climb_mps = self.plane.alt_m - self.last_alt_m;
+        self.last_alt_m = self.plane.alt_m;
         let hud = MavMessage::VFR_HUD(VFR_HUD_DATA {
             airspeed: (self.plane.airspeed_mps / self.airspeed_ratio) as f32,
+            climb: climb_mps as f32,
             ..Default::default()
         });
         self.event(control, hud);
+        let current_a = (self.cruise_current_a + self.current_per_climb_a * climb_mps)
+            .max(self.cruise_current_a / 10.0);
+        self.used_mah += current_a / 3.6;
+        let battery = MavMessage::BATTERY_STATUS(BATTERY_STATUS_DATA {
+            current_battery: (current_a * 100.0).round() as i16,
+            current_consumed: self.used_mah.round() as i32,
+            ..Default::default()
+        });
+        self.event(control, battery);
     }
 
     fn position(&self) -> MavMessage {
@@ -564,6 +594,51 @@ mod tests {
             assert!(rig.has_note("Altitudes not checked"), "{:?}", rig.notes());
             assert!(!rig.has_note("WARNING: WP"), "{:?}", rig.notes());
         }
+    }
+
+    #[test]
+    fn the_battery_is_predicted_at_the_current_measured_in_level_flight() {
+        // Up 20 m to WP1 and 20 m more to WP2, then level; 12 A level, 4 A more per m/s of
+        // climb (SITL's climb draws more too).
+        let square = vec![
+            wp(0.0, 800.0, 80.0),
+            wp(45.0, 800.0 * 2f64.sqrt(), 100.0),
+            wp(90.0, 800.0, 100.0),
+            wp(0.0, 0.0, 100.0),
+        ];
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), square);
+        control.request_params_check();
+        rig.set_guided(true);
+        // Before the first sample: the setting.
+        assert_eq!(control.cruise_current_a(), 10.0);
+        rig.run(&mut control, &link, 60.0);
+        let p = control.prediction().unwrap();
+        let energy = p.energy.unwrap();
+        // Climbs left out, and their ends: sampled after 5 s of level flight only. What is
+        // left is the climbs' slow tail, a few tenths of a m/s.
+        assert!((energy.current_a - 12.0).abs() < 0.15, "{energy:?}");
+        assert!((energy.used_mah - rig.used_mah).abs() < 1.0);
+        assert_eq!(energy.capacity_mah, Some(5000.0));
+        // What is left: 5000 mAh less what is used, less the current for the time to the end.
+        let expected = 5000.0 - rig.used_mah - energy.current_a * p.time_s / 3.6;
+        assert!((p.left_mah().unwrap() - expected).abs() < 5.0, "{p:?}");
+        let cruise_notes = |rig: &Rig| {
+            rig.notes()
+                .into_iter()
+                .filter(|n| n.starts_with("Cruise current: "))
+                .count()
+        };
+        assert_eq!(cruise_notes(&rig), 0, "not two minutes' worth yet");
+        rig.run(&mut control, &link, 150.0);
+        assert_eq!(cruise_notes(&rig), 1);
+        assert!(
+            rig.notes()
+                .iter()
+                .any(|n| n.starts_with("Cruise current: 12.0 A")),
+            "{:?}",
+            rig.notes()
+        );
     }
 
     #[test]

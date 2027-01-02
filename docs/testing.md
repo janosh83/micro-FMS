@@ -422,6 +422,26 @@ A replay cannot check these against logs flown before a new parameter request: t
 no answer to it, and while it waits the logged answers to later requests (`AIRSPEED_CRUISE`)
 go by. fms-0035 replayed predicted 17% early, at the current airspeed of the takeoff climb.
 
+### Battery
+
+SITL's battery (`BATT_MONITOR` 4, 3300 mAh) draws 11.3 A in level flight at 22 m/s, 45 A at
+takeoff, 18 A in a 5 m/s climb, 7.6 A in a 3 m/s descent (fms-0041). The charge left at the end
+of the 6-waypoint route, predicted along the way, against the 2513 mAh that were left
+(fms-0043):
+
+| Predicted at | Cruise current | Left at the end | Off |
+|---|---|---|---|
+| engaging | 10 A (the setting) | 2623 mAh | +110 mAh |
+| 15 s | measuring | 2461 mAh | -52 mAh |
+| 60 s | 11.4 A | 2490 mAh | -23 mAh |
+| 120 s on | 11.4 A | 2498-2515 mAh | within 15 mAh |
+
+Measured 11.4 A against SITL's 11.3 A. The first version took any level sample above 10 m/s:
+the takeoff run (level, 45 A, over 5 s) made it predict 468 mAh left on engaging (fms-0042),
+and samples just after levelling off gave 12.0 A (fms-0041). Sampling in GUIDED only, after 5 s
+level, fixed both. Through the fake connection (12 A level, 4 A more per m/s of climb): 12.0 A
+noted, 12.07 A after a minute (the climbs' slow tail).
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

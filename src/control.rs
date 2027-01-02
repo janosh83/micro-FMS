@@ -12,7 +12,7 @@ use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
-use crate::predict::{self, AirspeedRatio, EtaCheck};
+use crate::predict::{self, AirspeedRatio, CruiseCurrent, Energy, EtaCheck};
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
 use mavlink::{MavConnection, MavHeader};
@@ -53,6 +53,13 @@ pub enum Request {
 /// Below this airspeed the aircraft is taken to be on the ground: too slow to check descents with.
 const MIN_FLYING_AIRSPEED_MPS: f64 = 10.0;
 
+/// The current is sampled for the cruise current only in GUIDED, in level flight: climbing or
+/// sinking less than this (`VFR_HUD.climb`), for at least `LEVEL_FOR`. The current stays high
+/// for a few seconds after levelling off. GUIDED: a takeoff run is level too, at full throttle
+/// (SITL: 45 A, over 10 m/s for more than 5 s), and the pilot may fly at any throttle.
+const LEVEL_CLIMB_MPS: f64 = 0.5;
+const LEVEL_FOR: Duration = Duration::from_secs(5);
+
 /// `'a` is a lifetime: `Control` borrows the connection and must not outlive it. `C` is any
 /// connection type (TCP, UDP, serial); the compiler makes a version of `Control` for the one used.
 pub struct Control<'a, C: MavConnection<MavMessage>> {
@@ -72,6 +79,14 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     nav: Option<(Nav, Instant)>,
     /// True per equivalent airspeed, measured from `VFR_HUD`; handed to the FMS.
     airspeed_ratio: AirspeedRatio,
+    /// The last `VFR_HUD`'s airspeed and when it arrived.
+    hud: Option<(f64, Instant)>,
+    /// Since when `VFR_HUD` has said level flight; `None` while climbing or sinking.
+    level_since: Option<Instant>,
+    /// The current in level flight in GUIDED, measured from `BATTERY_STATUS`.
+    cruise_current: CruiseCurrent,
+    /// `BATT_CAPACITY`, from the parameter check.
+    capacity_mah: Option<f64>,
     phase_name: &'static str,
     /// Set while the position is too old, so the loss and the return are reported once each.
     position_lost: bool,
@@ -115,6 +130,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             wind: Velocity::CALM,
             nav: None,
             airspeed_ratio: AirspeedRatio::default(),
+            hud: None,
+            level_since: None,
+            cruise_current: CruiseCurrent::new(settings.battery),
+            capacity_mah: None,
             position_lost: false,
             waiting_for_position: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
@@ -126,6 +145,17 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     }
 
     /// The measured ratio of true to equivalent airspeed, for tests.
+    #[cfg(test)]
+    pub fn cruise_current_a(&self) -> f64 {
+        self.cruise_current.current_a()
+    }
+
+    /// The predictions from the last position, however old, for tests.
+    #[cfg(test)]
+    pub fn prediction(&self) -> Option<predict::Prediction> {
+        self.fms.predict(self.nav?.0)
+    }
+
     #[cfg(test)]
     pub fn airspeed_ratio(&self) -> f64 {
         self.airspeed_ratio.ratio()
@@ -189,6 +219,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
         if let Ok(p) = &result {
             self.fms
                 .set_cruise_airspeed(p.airspeed.cruise_mps.map(f64::from));
+            self.capacity_mah = p.battery.capacity_mah.map(f64::from);
         }
         // `as_ref` compares without moving `result`: `Option<&T>` against `Option<&T>`.
         if self.last_params.as_ref() == Some(&result) {
@@ -208,6 +239,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     params::check(&p.failsafe, self.target_system),
                     params::check_guided(&p.guided, &expected),
                     params::check_airspeed(&p.airspeed),
+                    params::check_battery(&p.battery),
                 ];
                 for check in checks {
                     self.note(check.summary);
@@ -267,6 +299,12 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             // Only in flight: on the ground both are noise.
             MavMessage::VFR_HUD(hud) if header.component_id == 1 => {
                 let equivalent_mps = f64::from(hud.airspeed);
+                self.hud = Some((equivalent_mps, now));
+                if f64::from(hud.climb).abs() >= LEVEL_CLIMB_MPS {
+                    self.level_since = None;
+                } else if self.level_since.is_none() {
+                    self.level_since = Some(now);
+                }
                 // `if let ... &&`: unpack, then test more, all in one `if` (Rust 2024).
                 if let Some((nav, at)) = self.nav
                     && now.saturating_duration_since(at) < POSITION_TIMEOUT
@@ -279,6 +317,33 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                     self.airspeed_ratio.add(true_mps, equivalent_mps);
                     self.fms.set_airspeed_ratio(self.airspeed_ratio.ratio());
                 }
+            }
+            // The first battery: the charge used, and the current for the cruise current.
+            MavMessage::BATTERY_STATUS(b) if header.component_id == 1 && b.id == 0 => {
+                // -1: not measured.
+                let current_a =
+                    (b.current_battery >= 0).then(|| f64::from(b.current_battery) / 100.0);
+                if let Some(current_a) = current_a
+                    && let Some((airspeed_mps, at)) = self.hud
+                    && now.saturating_duration_since(at) < POSITION_TIMEOUT
+                    && airspeed_mps >= MIN_FLYING_AIRSPEED_MPS
+                    && self.guided
+                    && let Some(since) = self.level_since
+                    && now.saturating_duration_since(since) >= LEVEL_FOR
+                    && self.cruise_current.add(current_a)
+                {
+                    self.note(format!(
+                        "Cruise current: {:.1} A, two minutes' average in level flight \
+                         (fms.toml battery.cruise_current_a)",
+                        self.cruise_current.current_a()
+                    ));
+                }
+                let energy = (b.current_consumed >= 0).then(|| Energy {
+                    used_mah: f64::from(b.current_consumed),
+                    current_a: self.cruise_current.current_a(),
+                    capacity_mah: self.capacity_mah,
+                });
+                self.fms.set_energy(energy);
             }
             MavMessage::WIND(w) => {
                 self.wind = Velocity::wind_from(f64::from(w.direction), f64::from(w.speed));
@@ -537,8 +602,14 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             .predict(nav)
             .and_then(|p| {
                 let next = p.waypoints.first()?;
+                // At the end: what is left, else what is used.
+                let battery = match (p.left_mah(), p.used_mah()) {
+                    (Some(left), _) => format!(", {left:.0} mAh left"),
+                    (None, Some(used)) => format!(", {used:.0} mAh used"),
+                    (None, None) => String::new(),
+                };
                 Some(format!(
-                    " | WP{} in {:3.0} s, end {:4.0} s",
+                    " | WP{} in {:3.0} s, end {:4.0} s{battery}",
                     next.index, next.time_s, p.time_s
                 ))
             })

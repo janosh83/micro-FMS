@@ -121,8 +121,10 @@ In progress (branch `predictions`): step 8, predictions, advisory only (never ch
 4. Vertical: climb limit (`TECS_CLMB_MAX`), altitudes predicted by flying a copy of VNAV ahead,
    T/C and T/D on the map, warning on engaging for altitudes missed by more than 15 m (replaced
    `vnav::steep_descents`). Done; within 0.6 m of SITL.
-5. Battery (electric plane): `BATTERY_STATUS`, mAh per waypoint and at the end, hold endurance,
-   reserve check including the return home. Cruise current unknown yet: measure in flight.
+5. Battery (electric plane): `BATTERY_STATUS`, mAh per waypoint and at the end (done: the
+   current measured in GUIDED level flight, starting from `cruise_current_a`, typical 10 A;
+   SITL within 15 mAh once measured), hold endurance, reserve check including the return home,
+   CDU.
 6. Predicted vs actual waypoint times in the event log, for calibration: from the start and per
    leg (`predict::EtaCheck`). Done; SITL calm within 2.5 s, legs in settled wind within 3%.
 

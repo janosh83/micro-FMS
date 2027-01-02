@@ -42,3 +42,9 @@ sink_limit_mps = 5.0
 climb_limit_mps = 5.0
 # VNAV never commands lower than this, meters above home, whatever the plan says.
 min_alt_m = 30.0
+
+[battery]
+# Current in level flight at cruise, A. Only the starting value: the FMS measures it in level
+# flight (BATTERY_STATUS, about two minutes' average) and predicts the charge used with that.
+# 10 A is typical of a 1.5-2 m electric trainer on 4S; set it to what the plane draws.
+cruise_current_a = 10.0

@@ -81,6 +81,16 @@ the aircraft following its targets at most at `climb_limit_mps` and `sink_limit_
 the altitude where each waypoint's is due, and where each climb ends (top of climb) and each
 descent starts (top of descent).
 
+And the battery: the charge used so far (`BATTERY_STATUS`) plus the cruise current for the
+time ahead, less ArduPilot's `BATT_CAPACITY`, gives what is left at the end of the route,
+shown on the console line: `end  210 s, 2498 mAh left` (`mAh used` if the capacity is not
+known). The cruise current starts at `cruise_current_a` in `fms.toml` (10 A, a typical value)
+and is then measured: in GUIDED, after 5 s of level flight (the current stays up for a few
+seconds after a climb, and a takeoff run is level too, at full throttle), averaged over about
+two minutes. Once two minutes are in, the event log says it once: `Cruise current: 11.4 A, two
+minutes' average in level flight`, the value to put in `fms.toml`. Climbs take more and descents
+less; only the level current is predicted with, so a route mostly climbing is predicted short.
+
 Each waypoint reached (where the route moves on, at its turn) is noted in the event log against
 the predictions, for calibrating them on the real plane:
 
@@ -206,7 +216,7 @@ refused command and a new plan are handled, and that the square is flown as in `
 ## Settings
 
 `fms.toml` holds the tuning (bank limits, lookahead, `GUIDED_P`, descent rate, minimum altitude),
-the web address and the flight log directory. Every key is documented in the file. Keys left out take the defaults, which are the
+the cruise current the battery predictions start from, the web address and the flight log directory. Every key is documented in the file. Keys left out take the defaults, which are the
 values in the repo's file. A misspelled key or an unusable value stops the FMS before it connects.
 The FMS reads the file at startup, so restart it after a change.
 
@@ -340,5 +350,14 @@ Airspeed: cruise 22 m/s, range 10-30 m/s
   settings are known.
 - Older firmware (before 4.5) calls them `TRIM_ARSPD_CM` (in cm/s), `ARSPD_FBW_MIN` and
   `ARSPD_FBW_MAX`, which are read instead.
+
+And the battery (SITL's):
+
+```
+Battery: monitor 4, capacity 3300 mAh
+```
+
+- `BATT_MONITOR = 0`: no battery monitor, so no battery predictions (`WARNING:`).
+- `BATT_CAPACITY` not read or 0: the charge used is predicted, not what is left (`WARNING:`).
 
 Test results so far are in [docs/testing.md](docs/testing.md).
