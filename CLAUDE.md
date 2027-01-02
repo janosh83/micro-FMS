@@ -3,7 +3,8 @@
 A hobby flight management system in Rust. It runs on a Raspberry Pi Zero 2 W in an RC plane and
 sends targets to an ArduPilot board over MAVLink. Writing our own FMS is the point of the project.
 See `README.md` for the overview, code layout, setup and commands, and `docs/testing.md` for SITL
-results. Add new test results there, not here.
+results. Add new test results there, not here. `docs/flight-tests.md` is the checklist for the real
+plane: keep its expected values in step when SITL or simulator results change.
 
 ## Working with me
 

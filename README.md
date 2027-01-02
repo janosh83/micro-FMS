@@ -230,6 +230,9 @@ Without a settings file it uses `./fms.toml` if present, else the defaults.
 3. Only then fly with the FMS, at a safe altitude and within sight, with geofence and return to
    launch set up in ArduPilot.
 
+`docs/flight-tests.md` lists the checks for each stage, with what SITL and the simulator expect,
+and what to calibrate from the logs afterwards.
+
 ArduPilot settings to check, because the defaults do nothing in GUIDED:
 
 - `FS_LONG_ACTN = 1`: return to launch on a long failsafe. The default 0 means "continue", so
