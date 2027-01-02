@@ -170,6 +170,11 @@ fn safe_params() -> params::Params {
             sink_max_mps: Some(5.0),
             roll_limit_deg: Some(45.0),
         },
+        airspeed: params::Airspeed {
+            cruise_mps: Some(22.0),
+            min_mps: Some(10.0),
+            max_mps: Some(30.0),
+        },
     }
 }
 
@@ -433,6 +438,34 @@ mod tests {
         assert!(rig.has_note("WARNING: FS_LONG_ACTN = 0"), "{notes:?}");
         assert!(rig.has_note("Guided commands: present"), "{notes:?}");
         assert!(rig.has_note("Route started"), "{notes:?}");
+    }
+
+    #[test]
+    fn mission_speeds_outside_the_range_are_warned_about() {
+        let link = FakeLink::default();
+        let mut mission = straight();
+        mission[1].speed_mps = Some(35.0);
+        let (mut control, mut rig) = rig(&link, plane(), mission);
+        // At startup the mission comes before the settings: checked when they come.
+        control.request_download();
+        control.request_params_check();
+        rig.run(&mut control, &link, 2.0);
+        let warnings = |rig: &Rig| {
+            rig.notes()
+                .iter()
+                .filter(|n| n.starts_with("WARNING: Airspeed 35 m/s from WP2 is above"))
+                .count()
+        };
+        assert!(
+            rig.has_note("Airspeed: cruise 22 m/s, range 10-30 m/s"),
+            "{:?}",
+            rig.notes()
+        );
+        assert_eq!(warnings(&rig), 1, "{:?}", rig.notes());
+        // Each download in GUIDED checks it again, like the descents.
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 3.0);
+        assert_eq!(warnings(&rig), 2, "{:?}", rig.notes());
     }
 
     #[test]

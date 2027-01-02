@@ -32,6 +32,7 @@ Plane on the ground, propeller off or motor disarmed. Pi wired to a TELEM port.
 | `SERIALx_PROTOCOL = 2` on the Pi's port | FMS prints "Aircraft found" and the GPS fix | |
 | Failsafe check at startup | No `WARNING:` lines: `FS_LONG_ACTN = 1`, `THR_FAILSAFE = 1`, `MAV_GCS_SYSID` not covering 1 | |
 | Guided commands check at startup | "Guided commands: present (GUIDED_P ...)" and no `WARNING:`: the firmware has the commands, and `GUIDED_P`, `TECS_SINK_MAX` match `heading_gain`, `sink_limit_mps`, `ROLL_LIMIT_DEG` is at least `max_bank_deg` | |
+| Airspeed check at startup | "Airspeed: cruise ... m/s, range ...-... m/s" with the real plane's values (SITL: 22, 10-30); no `WARNING:` for the mission's speeds | |
 | Plan uploaded from QGroundControl, GUIDED selected on the ground | "Mission: N route waypoints, altitudes ..." as planned; "Descents not checked ...: not flying yet" if it descends | |
 | Guided commands accepted (GUIDED on the ground, GPS fix) | No "... refused" note | |
 | Switch out of GUIDED | "Not GUIDED: FMS only watches", commands stop | |

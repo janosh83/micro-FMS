@@ -80,6 +80,8 @@ pub struct Fms {
     phase: Phase,
     plan: Vec<Waypoint>,
     tuning: Tuning,
+    /// ArduPlane's `AIRSPEED_CRUISE`, flown where the mission sets no speed; `None` until read.
+    cruise_mps: Option<f64>,
 }
 
 impl Fms {
@@ -88,6 +90,7 @@ impl Fms {
             phase: Phase::Standby,
             plan: Vec::new(),
             tuning,
+            cruise_mps: None,
         }
     }
 
@@ -97,6 +100,11 @@ impl Fms {
 
     pub fn tuning(&self) -> &Tuning {
         &self.tuning
+    }
+
+    /// The aircraft's cruise airspeed, for the predictions; `None` if it could not be read.
+    pub fn set_cruise_airspeed(&mut self, cruise_mps: Option<f64>) {
+        self.cruise_mps = cruise_mps;
     }
 
     /// The plan from the aircraft's mission.
@@ -168,13 +176,17 @@ impl Fms {
 
     /// How long the rest of the route takes from `nav`, waypoint by waypoint; `None` unless
     /// flying one. Each leg is flown at the mission's airspeed for it, like `update` commands.
-    /// Where the mission sets none, ArduPlane flies its cruise airspeed (`AIRSPEED_CRUISE`),
-    /// which the FMS does not know yet: the current airspeed stands in for it.
+    /// Where the mission sets none, ArduPlane flies its cruise airspeed (`AIRSPEED_CRUISE`);
+    /// until that is read, the current airspeed stands in for it.
     pub fn predict(&self, nav: Nav) -> Option<Prediction> {
         let Phase::Enroute { route, .. } = &self.phase else {
             return None;
         };
-        let cruise_mps = (nav.ground - nav.wind).speed_mps();
+        // `unwrap_or_else` runs the closure only if needed, unlike `unwrap_or`, which takes a
+        // value computed beforehand.
+        let cruise_mps = self
+            .cruise_mps
+            .unwrap_or_else(|| (nav.ground - nav.wind).speed_mps());
         let path = route.path_ahead(nav.position, nav.ground, nav.wind);
         // The closure borrows `self.plan`; `move` is not needed, as it is used right here.
         let airspeed_on_leg = |leg: usize| {
@@ -311,6 +323,28 @@ mod tests {
             alt_m: Some(80.0),
             speed_mps: None,
         }]
+    }
+
+    #[test]
+    fn predictions_fly_at_cruise_where_the_mission_sets_no_speed() {
+        let mut fms = Fms::new(TUNING);
+        fms.set_plan(north_plan());
+        let start = at(49.0, 16.0); // 15 m/s
+        assert_eq!(fms.predict(start), None, "nothing to predict in standby");
+        fms.engage(Some(start));
+        // Until the cruise airspeed is known, the current one.
+        let time = fms.predict(start).unwrap().time_s;
+        assert!((time - 1113.2 / 15.0).abs() < 0.1, "{time} s");
+        fms.set_cruise_airspeed(Some(22.0));
+        let time = fms.predict(start).unwrap().time_s;
+        assert!((time - 1113.2 / 22.0).abs() < 0.1, "{time} s");
+        // A mission speed wins.
+        let mut plan = north_plan();
+        plan[0].speed_mps = Some(18.0);
+        fms.set_plan(plan);
+        fms.engage(Some(start));
+        let time = fms.predict(start).unwrap().time_s;
+        assert!((time - 1113.2 / 18.0).abs() < 0.1, "{time} s");
     }
 
     #[test]

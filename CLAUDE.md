@@ -106,8 +106,8 @@ Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threa
 In progress (branch `predictions`): step 8, predictions, advisory only (never change a command):
 
 1. Path ahead along the real turns and teardrops (`Route::path_ahead`); VNAV's distances use it. Done.
-2. Time to go per waypoint (`predict.rs`, `Fms::predict`): within 3% of `sim.rs` flights. Done,
-   except `AIRSPEED_CRUISE`: legs without a mission speed use the current airspeed for now.
+2. Time to go per waypoint (`predict.rs`, `Fms::predict`): within 3% of `sim.rs` flights; legs
+   without a mission speed at `AIRSPEED_CRUISE` (read at startup). Done; not yet flown in SITL.
 3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed).
 4. Vertical: climb rate (`TECS_CLIMB_MAX`), predicted altitude per waypoint, T/C and T/D markers,
    warning when an altitude is not reached.
@@ -167,6 +167,8 @@ altitude and within sight.
   in the command's frame (relative, absolute, terrain all accepted; z 0 and -1 DENIED). param3 "rate", 0 = max.
   But ArduPlane sets its demand to *current altitude* + rate × dt each update, so a few m/s barely moves the
   plane (SITL: 0.6 m/s sink with 6 m/s). Send 0 and shape the descent by moving the target. Cleared by mode change.
+- Airspeed parameters, read by `params.rs`: `AIRSPEED_CRUISE`, `AIRSPEED_MIN`, `AIRSPEED_MAX`
+  (m/s; before 4.5 `TRIM_ARSPD_CM` in cm/s, `ARSPD_FBW_MIN`, `ARSPD_FBW_MAX`). SITL: 22, 10-30.
 - Parameters (`params.rs`): `PARAM_REQUEST_READ` by name, index -1. ArduPlane 4.7 answers a missing
   name with `PARAM_ERROR`; older versions don't answer at all, so a timeout means "missing" too.
   Values are `f32` whatever the type. `param_id` is a `CharArray<16>`: `"NAME".into()`, `.to_str()`.

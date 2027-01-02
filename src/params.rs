@@ -19,6 +19,9 @@
 //!   boards with little flash leave them out (`minimize_common.inc`), and then the commands are
 //!   answered `UNSUPPORTED`. Reading `GUIDED_P` tells without sending a flight command.
 //! - `TECS_SINK_MAX` is the fastest ArduPlane sinks, `ROLL_LIMIT_DEG` caps the bank the FMS asks.
+//! - `AIRSPEED_CRUISE` is flown where the mission sets no speed; `MAV_CMD_GUIDED_CHANGE_SPEED`
+//!   fails outside `AIRSPEED_MIN`..`AIRSPEED_MAX`, and the plane keeps its speed. Before 4.5
+//!   they were `TRIM_ARSPD_CM` (in cm/s), `ARSPD_FBW_MIN` and `ARSPD_FBW_MAX`.
 
 use crate::clock::Clock;
 use crate::link::{Result, exchange};
@@ -44,6 +47,14 @@ pub struct Guided {
     pub guided_p: Lookup,
     pub sink_max_mps: Option<f32>,
     pub roll_limit_deg: Option<f32>,
+}
+
+/// ArduPlane's airspeeds, m/s; `None` where not read.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Airspeed {
+    pub cruise_mps: Option<f32>,
+    pub min_mps: Option<f32>,
+    pub max_mps: Option<f32>,
 }
 
 /// How a parameter request went.
@@ -72,6 +83,7 @@ impl Lookup {
 pub struct Params {
     pub failsafe: Failsafe,
     pub guided: Guided,
+    pub airspeed: Airspeed,
 }
 
 /// The `fms.toml` values that mirror a parameter, to compare with it.
@@ -148,10 +160,25 @@ pub fn read(
         sink_max_mps: lookup(&["TECS_SINK_MAX"])?.value(),
         roll_limit_deg: lookup(&["ROLL_LIMIT_DEG"])?.value(),
     };
+    // `match` on the `Option`: the old name only if the new one is not there, as its unit
+    // differs (cm/s).
+    let cruise_mps = match lookup(&["AIRSPEED_CRUISE"])?.value() {
+        Some(v) => Some(v),
+        None => lookup(&["TRIM_ARSPD_CM"])?.value().map(|cm| cm / 100.0),
+    };
+    let airspeed = Airspeed {
+        cruise_mps,
+        min_mps: lookup(&["AIRSPEED_MIN", "ARSPD_FBW_MIN"])?.value(),
+        max_mps: lookup(&["AIRSPEED_MAX", "ARSPD_FBW_MAX"])?.value(),
+    };
     if !answered {
         return Err("no reply from the aircraft".into());
     }
-    Ok(Params { failsafe, guided })
+    Ok(Params {
+        failsafe,
+        guided,
+        airspeed,
+    })
 }
 
 /// One parameter: `Some(Some(value))`, `Some(None)` if ArduPilot says it has no such parameter,
@@ -298,6 +325,57 @@ pub fn check_guided(g: &Guided, expected: &Expected) -> Check {
         number(g.roll_limit_deg, "°"),
     );
     Check { summary, warnings }
+}
+
+/// The airspeeds: a summary, and a warning if the cruise airspeed, which the predictions use,
+/// is unknown.
+pub fn check_airspeed(a: &Airspeed) -> Check {
+    let mut warnings = Vec::new();
+    if a.cruise_mps.is_none() {
+        warnings.push(
+            "AIRSPEED_CRUISE not read: legs without a mission speed are predicted at the current \
+             airspeed"
+                .to_string(),
+        );
+    }
+    let number = |v: Option<f32>| v.map_or("?".to_string(), |v| v.to_string());
+    let summary = format!(
+        "Airspeed: cruise {} m/s, range {}-{} m/s",
+        number(a.cruise_mps),
+        number(a.min_mps),
+        number(a.max_mps)
+    );
+    Check { summary, warnings }
+}
+
+/// Warnings for the mission's airspeeds outside ArduPlane's range: it refuses them, and the plane
+/// keeps the speed it had. `speeds` is the airspeed for the leg to each waypoint, in plan order,
+/// as `mission` gives it (each speed change carries on to the waypoints after it); one warning
+/// per change. An end of the range not read is not checked.
+pub fn speeds_out_of_range(a: &Airspeed, speeds: &[Option<f64>]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut previous = None;
+    for (i, &speed) in speeds.iter().enumerate() {
+        // Only where a new speed starts.
+        if speed == previous {
+            continue;
+        }
+        previous = speed;
+        let Some(v) = speed else { continue };
+        let problem = match (a.min_mps, a.max_mps) {
+            (Some(min), _) if v < f64::from(min) => Some(format!("below AIRSPEED_MIN {min}")),
+            (_, Some(max)) if v > f64::from(max) => Some(format!("above AIRSPEED_MAX {max}")),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            warnings.push(format!(
+                "Airspeed {v} m/s from WP{} is {problem} m/s: ArduPlane refuses it and keeps \
+                 its speed",
+                i + 1
+            ));
+        }
+    }
+    warnings
 }
 
 /// More than rounding apart: `a` came as `f32`.
@@ -449,6 +527,42 @@ mod tests {
         assert!(warnings[0].ends_with("Set heading_gain = 4000."));
         assert!(warnings[1].ends_with("Set sink_limit_mps = 4.2."));
         assert!(warnings[2].starts_with("ROLL_LIMIT_DEG = 25 is below"));
+    }
+
+    /// ArduPlane 4.7.3's SITL plane, as read from it (`fms-0031.tlog`).
+    const SITL_AIRSPEED: Airspeed = Airspeed {
+        cruise_mps: Some(22.0),
+        min_mps: Some(10.0),
+        max_mps: Some(30.0),
+    };
+
+    #[test]
+    fn airspeeds_are_summed_up() {
+        let check = check_airspeed(&SITL_AIRSPEED);
+        assert!(check.warnings.is_empty());
+        assert_eq!(check.summary, "Airspeed: cruise 22 m/s, range 10-30 m/s");
+        let unknown = check_airspeed(&Airspeed::default());
+        assert_eq!(unknown.summary, "Airspeed: cruise ? m/s, range ?-? m/s");
+        assert!(unknown.warnings[0].starts_with("AIRSPEED_CRUISE not read"));
+    }
+
+    #[test]
+    fn speeds_outside_the_range_are_warned_once_per_change() {
+        let speeds = [
+            None,
+            Some(8.0),
+            Some(8.0),
+            Some(20.0),
+            Some(35.0),
+            Some(35.0),
+        ];
+        let warnings = speeds_out_of_range(&SITL_AIRSPEED, &speeds);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("Airspeed 8 m/s from WP2 is below AIRSPEED_MIN 10"));
+        assert!(warnings[1].starts_with("Airspeed 35 m/s from WP5 is above AIRSPEED_MAX 30"));
+        // Within the range, or no range known: nothing.
+        assert!(speeds_out_of_range(&SITL_AIRSPEED, &[Some(16.0), Some(28.0)]).is_empty());
+        assert!(speeds_out_of_range(&Airspeed::default(), &speeds).is_empty());
     }
 
     #[test]

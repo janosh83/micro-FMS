@@ -170,6 +170,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
     /// The parameter check's result, noted unless it is the same as last time. The FMS only
     /// warns; flying with the settings is the pilot's call.
     fn on_params(&mut self, result: std::result::Result<params::Params, String>) {
+        if let Ok(p) = &result {
+            self.fms
+                .set_cruise_airspeed(p.airspeed.cruise_mps.map(f64::from));
+        }
         // `as_ref` compares without moving `result`: `Option<&T>` against `Option<&T>`.
         if self.last_params.as_ref() == Some(&result) {
             return;
@@ -186,6 +190,7 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                 let checks = [
                     params::check(&p.failsafe, self.target_system),
                     params::check_guided(&p.guided, &expected),
+                    params::check_airspeed(&p.airspeed),
                 ];
                 for check in checks {
                     self.note(check.summary);
@@ -193,6 +198,10 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
                         self.note(format!("WARNING: {warning}"));
                     }
                 }
+                // A plan downloaded before the settings were known is checked now.
+                let speeds: Vec<Option<f64>> =
+                    self.fms.plan().iter().map(|w| w.speed_mps).collect();
+                self.check_speeds(&p.airspeed, &speeds);
             }
             Err(e) => self.note(format!(
                 "WARNING: ArduPilot's settings not checked (failsafe, guided commands), could not \
@@ -273,6 +282,13 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             self.note(line);
         }
         self.check_descents(&plan.waypoints);
+        // Once the settings are known. A pattern can look inside nested types at once: here a
+        // `Result` inside an `Option`. `airspeed` is copied out, as `self` is changed below.
+        if let Some(Ok(p)) = &self.last_params {
+            let airspeed = p.airspeed;
+            let speeds: Vec<Option<f64>> = plan.waypoints.iter().map(|w| w.speed_mps).collect();
+            self.check_speeds(&airspeed, &speeds);
+        }
         if self.guided && plan.waypoints.is_empty() {
             self.note("No waypoints: upload a plan from QGroundControl, then select GUIDED again");
         }
@@ -281,6 +297,13 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             if self.guided {
                 self.engage(now);
             }
+        }
+    }
+
+    /// Warns about mission airspeeds that ArduPlane would refuse.
+    fn check_speeds(&mut self, airspeed: &params::Airspeed, speeds: &[Option<f64>]) {
+        for warning in params::speeds_out_of_range(airspeed, speeds) {
+            self.note(format!("WARNING: {warning}"));
         }
     }
 

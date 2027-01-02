@@ -42,8 +42,8 @@ Altitudes are taken above home. A speed change (`DO_CHANGE_SPEED`, "Change speed
 QGroundControl, or a waypoint's "Flight speed") sets the airspeed from the next waypoint's leg on;
 the FMS sends it with the course and altitude. Without one it sends no speed and ArduPlane flies its
 cruise airspeed (`AIRSPEED_CRUISE`). Groundspeed changes and "back to default" are skipped, as is
-throttle. Keep speeds within `AIRSPEED_MIN`..`AIRSPEED_MAX`: ArduPlane refuses others, and the
-FMS notes the refusal. The same mission can be flown in AUTO by ArduPilot alone, as a
+throttle. Keep speeds within `AIRSPEED_MIN`..`AIRSPEED_MAX`: ArduPlane refuses others. The FMS
+warns about them when it downloads the mission, and notes a refusal. The same mission can be flown in AUTO by ArduPilot alone, as a
 fallback and for comparison. No network to the Pi is needed.
 
 ### Flight phases
@@ -70,7 +70,7 @@ round the turn arcs and through teardrops.
 ### Predictions
 
 While enroute the FMS predicts the time to each waypoint and to the end of the route, from the
-path ahead, each leg's airspeed (the mission's, or the current airspeed where it sets none) and the
+path ahead, each leg's airspeed (the mission's, or ArduPlane's `AIRSPEED_CRUISE` where it sets none) and the
 current wind. The console line shows the next waypoint and the end: `WP2 in  45 s, end  310 s`.
 They are advice only and never change a command. In the simulator they come within 3% of the
 flown times (`docs/testing.md`, "Predictions"). More to come: see the roadmap in `CLAUDE.md`.
@@ -291,5 +291,19 @@ Guided commands: present (GUIDED_P 5000), TECS_SINK_MAX 5 m/s, ROLL_LIMIT_DEG 65
 - `GUIDED_P` or `TECS_SINK_MAX` different from `heading_gain` or `sink_limit_mps` in `fms.toml`:
   set the `fms.toml` value to the aircraft's.
 - `ROLL_LIMIT_DEG` below `max_bank_deg`: ArduPlane will bank less than the FMS plans for.
+
+And the airspeeds, with a third line (SITL's values):
+
+```
+Airspeed: cruise 22 m/s, range 10-30 m/s
+```
+
+- `AIRSPEED_CRUISE` is what the predictions fly legs at where the mission sets no speed. Not
+  read: they use the current airspeed, with a `WARNING:`.
+- A mission speed outside `AIRSPEED_MIN`..`AIRSPEED_MAX` gets a `WARNING:` naming the waypoint
+  it starts at: ArduPlane would refuse it and keep its speed. Checked on each download once the
+  settings are known.
+- Older firmware (before 4.5) calls them `TRIM_ARSPD_CM` (in cm/s), `ARSPD_FBW_MIN` and
+  `ARSPD_FBW_MAX`, which are read instead.
 
 Test results so far are in [docs/testing.md](docs/testing.md).
