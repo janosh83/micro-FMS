@@ -86,6 +86,9 @@ plane: keep its expected values in step when SITL or simulator results change.
 
 ## Known weaknesses
 
+- Predictions are only as good as ArduPilot's wind estimate, which settles slowly after takeoff
+  (SITL, 8 m/s: 3.4 m/s on selecting GUIDED, 7 m/s after 30 s). Then a route into the wind is
+  predicted 10% early. Without an airspeed sensor it may be slower still: check on the real plane.
 - Corners of ~131-150° are still fly-bys that end beside the next leg (42 m at 135° in the simulator).
 - Teardrops are large: 435 m from the waypoint calm, up to 722 m with 8 m/s of wind (SITL). Mind
   the geofence and line of sight. In that wind they trail by up to 36 m (SITL at 22.5°; 67 m at
@@ -107,7 +110,8 @@ In progress (branch `predictions`): step 8, predictions, advisory only (never ch
 
 1. Path ahead along the real turns and teardrops (`Route::path_ahead`); VNAV's distances use it. Done.
 2. Time to go per waypoint (`predict.rs`, `Fms::predict`): within 3% of `sim.rs` flights; legs
-   without a mission speed at `AIRSPEED_CRUISE` (read at startup). Done; not yet flown in SITL.
+   without a mission speed at `AIRSPEED_CRUISE` (read at startup), made true airspeeds by the
+   ratio measured from `VFR_HUD` (`predict::AirspeedRatio`). Flown in SITL. Done.
 3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed).
 4. Vertical: climb rate (`TECS_CLIMB_MAX`), predicted altitude per waypoint, T/C and T/D markers,
    warning when an altitude is not reached.

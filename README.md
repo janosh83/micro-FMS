@@ -71,7 +71,10 @@ round the turn arcs and through teardrops.
 
 While enroute the FMS predicts the time to each waypoint and to the end of the route, from the
 path ahead, each leg's airspeed (the mission's, or ArduPlane's `AIRSPEED_CRUISE` where it sets none) and the
-current wind. The console line shows the next waypoint and the end: `WP2 in  45 s, end  310 s`.
+current wind. ArduPlane's airspeeds are equivalent airspeeds; in thinner air (higher, warmer)
+the plane is faster through it. The FMS measures the ratio in flight, true airspeed (groundspeed
+minus wind) against ArduPlane's (`VFR_HUD`), averaged over about a minute, and predicts with
+true airspeeds. The console line shows the next waypoint and the end: `WP2 in  45 s, end  310 s`.
 They are advice only and never change a command. In the simulator they come within 3% of the
 flown times (`docs/testing.md`, "Predictions"). More to come: see the roadmap in `CLAUDE.md`.
 

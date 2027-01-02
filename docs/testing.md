@@ -330,6 +330,40 @@ flown faster than the instant change predicted. Not yet checked in SITL.
 Measuring VNAV's distances along the path (round arcs, through teardrops) instead of along the
 legs left every simulator test within its limits.
 
+Flown in SITL, 2027-01-02: the stored mission (six waypoints, about 5 km, 50 → 100 → 50 m, no
+speeds), GUIDED at 42 m after takeoff. Predicted arrival at the end of the route = the tick's
+time + the predicted time to go, against when the hold began:
+
+| Flight | Log | Hold at | On engaging | From 40 s on |
+|---|---|---|---|---|
+| Calm | `fms-0032.tlog` | 212.0 s | 213 s (+1 s) | 212-217 s (up to +5 s) |
+| 8 m/s from 300° | `fms-0033.tlog` | 249.0 s | 224 s (-25 s) | 249-252 s (up to +3 s) |
+
+- **The true airspeed is higher than ArduPlane's.** `AIRSPEED_CRUISE` and `VFR_HUD.airspeed`
+  are equivalent airspeeds: calm, the plane flew 22.03 m/s by `VFR_HUD` but 22.72 m/s over the
+  ground (wind estimate 0.3 m/s), 3.1% faster, at 340 m above sea level in SITL's air. Predicted
+  at 22 m/s, the route came out a few seconds long.
+- **ArduPilot's wind estimate takes time.** On engaging in wind it said 3.4 m/s (SITL: 8), 6.9 m/s
+  after 30 s and 7.6 m/s after 80 s. The long leg into the wind was predicted too fast: 25 s
+  early (10%). Once the estimate had settled, within 3 s (1.2%).
+
+The FMS now measures the ratio of true to equivalent airspeed in flight (`predict::AirspeedRatio`,
+from `VFR_HUD`) and predicts with true airspeeds. Replayed through the filter, the two logs settle
+at 1.02-1.03 (the calm flight's steady legs: 1.031); the single samples of the wind flight
+scatter from 0.71 to 1.13, so samples outside 0.85-1.25 are dropped. The same calm flight again
+(the console rounds to whole seconds):
+
+| FMS | Log | Hold at | On engaging | From 40 s on |
+|---|---|---|---|---|
+| Cruise airspeed as is | `fms-0032.tlog` | 212.0 s | +1.0 s | -0.5 to +4.0 s |
+| Measured ratio | `fms-0034.tlog` | 211.0 s | +15.0 s | -0.5 to +3.5 s |
+| Ratio, with the climb rate | `fms-0035.tlog` | 211.5 s | -3.5 s | -1.0 to +1.0 s |
+
+The second flight's ratio was 0.941 on engaging: the takeoff climbs at ~10 m/s, and ArduPlane's
+airspeed is along the flight path, while groundspeed minus wind is only its horizontal part. With
+`VFR_HUD.climb` in the true airspeed (`hypot`), the same samples give 1.00-1.01, and the ratio was
+1.008 on engaging, 1.02-1.03 later.
+
 ## Speed
 
 Speed changes, 2027-01-02, SITL (`fms-0027.tlog`, calm): cruise (22 m/s) to WP1, 1500 m at

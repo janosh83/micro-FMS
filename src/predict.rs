@@ -16,6 +16,61 @@ const ARC_STEP_DEG: f64 = 5.0;
 /// the airspeed would otherwise make it take forever.
 const MIN_GROUNDSPEED_MPS: f64 = 1.0;
 
+/// Samples of the ratio outside this range are dropped: in turns, or while ArduPilot's wind
+/// estimate is still settling, true airspeed (groundspeed - wind) can be far off for a while.
+/// Real air gives about 1.0 (sea level, cold) to 1.2 (2500 m, hot).
+const RATIO_RANGE: std::ops::RangeInclusive<f64> = 0.85..=1.25;
+
+/// The first this many samples are simply averaged; after that each new one counts this much,
+/// so the ratio follows the last minute or so (one sample a second).
+const RATIO_SAMPLES: u32 = 60;
+
+/// The ratio of true to equivalent airspeed, measured in flight.
+///
+/// ArduPlane's airspeeds (`AIRSPEED_CRUISE`, speed commands, `VFR_HUD.airspeed`) are equivalent
+/// airspeeds: what the wings feel. In thinner air (higher, warmer) the plane moves faster through
+/// it: SITL at 340 m flew 22.0 m/s by `VFR_HUD` but 22.7 m/s through the air (`docs/testing.md`).
+/// The air's density would give it too, but only as well as its temperature is known; this
+/// needs none, and follows the weather and the altitude.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirspeedRatio {
+    ratio: f64,
+    samples: u32,
+}
+
+impl Default for AirspeedRatio {
+    /// 1 until measured: true airspeed taken as equivalent.
+    fn default() -> Self {
+        AirspeedRatio {
+            ratio: 1.0,
+            samples: 0,
+        }
+    }
+}
+
+impl AirspeedRatio {
+    /// Adds a sample: the true airspeed (groundspeed - wind, with the climb rate) and the
+    /// aircraft's equivalent airspeed at the same moment. Samples outside `RATIO_RANGE` are dropped.
+    pub fn add(&mut self, true_mps: f64, equivalent_mps: f64) {
+        if equivalent_mps <= 0.0 {
+            return;
+        }
+        let sample = true_mps / equivalent_mps;
+        if !RATIO_RANGE.contains(&sample) {
+            return;
+        }
+        // A running mean at first (1/1, 1/2, 1/3, ...), then a moving average of fixed weight:
+        // like `ratio += (sample - ratio) / n` in Python.
+        self.samples = (self.samples + 1).min(RATIO_SAMPLES);
+        self.ratio += (sample - self.ratio) / f64::from(self.samples);
+    }
+
+    /// True airspeed per equivalent airspeed.
+    pub fn ratio(&self) -> f64 {
+        self.ratio
+    }
+}
+
 /// When the aircraft gets to a waypoint ahead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WaypointEta {
@@ -252,6 +307,40 @@ mod tests {
         assert!((wp.sequence_s - 20.0).abs() < 1e-9);
         assert!((wp.time_s - 30.0).abs() < 1e-9); // 100 m more at 10 m/s
         assert_eq!(wp.distance_m, 500.0);
+    }
+
+    #[test]
+    fn airspeed_ratio_averages_and_drops_outliers() {
+        let mut r = AirspeedRatio::default();
+        assert_eq!(r.ratio(), 1.0);
+        r.add(22.7, 22.0);
+        assert!(
+            (r.ratio() - 22.7 / 22.0).abs() < 1e-9,
+            "the first sample is taken as is"
+        );
+        // A turn with a wrong wind estimate: dropped, as is a bad equivalent airspeed.
+        r.add(15.0, 22.0);
+        r.add(22.0, 0.0);
+        assert!((r.ratio() - 22.7 / 22.0).abs() < 1e-9);
+        r.add(22.0 * 1.01, 22.0);
+        assert!(
+            (r.ratio() - (1.0318 + 1.01) / 2.0).abs() < 1e-3,
+            "{}",
+            r.ratio()
+        );
+    }
+
+    #[test]
+    fn airspeed_ratio_follows_a_change_within_a_few_minutes() {
+        let mut r = AirspeedRatio::default();
+        for _ in 0..1000 {
+            r.add(20.0, 20.0);
+        }
+        // After 60 samples it still moves, by 1/60 of the difference each.
+        for _ in 0..180 {
+            r.add(21.0, 20.0);
+        }
+        assert!((r.ratio() - 1.05).abs() < 0.003, "{}", r.ratio());
     }
 
     #[test]

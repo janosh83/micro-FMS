@@ -82,6 +82,9 @@ pub struct Fms {
     tuning: Tuning,
     /// ArduPlane's `AIRSPEED_CRUISE`, flown where the mission sets no speed; `None` until read.
     cruise_mps: Option<f64>,
+    /// True airspeed per equivalent airspeed (`predict::AirspeedRatio`): ArduPlane's airspeeds
+    /// are equivalent, the predictions need true ones. 1 until measured.
+    airspeed_ratio: f64,
 }
 
 impl Fms {
@@ -91,6 +94,7 @@ impl Fms {
             plan: Vec::new(),
             tuning,
             cruise_mps: None,
+            airspeed_ratio: 1.0,
         }
     }
 
@@ -105,6 +109,11 @@ impl Fms {
     /// The aircraft's cruise airspeed, for the predictions; `None` if it could not be read.
     pub fn set_cruise_airspeed(&mut self, cruise_mps: Option<f64>) {
         self.cruise_mps = cruise_mps;
+    }
+
+    /// True airspeed per equivalent airspeed, as measured, for the predictions.
+    pub fn set_airspeed_ratio(&mut self, ratio: f64) {
+        self.airspeed_ratio = ratio;
     }
 
     /// The plan from the aircraft's mission.
@@ -182,10 +191,14 @@ impl Fms {
         let Phase::Enroute { route, .. } = &self.phase else {
             return None;
         };
+        // The mission's and ArduPlane's airspeeds are equivalent airspeeds: made true by the
+        // measured ratio. The current airspeed (groundspeed - wind) is true already.
+        let ratio = self.airspeed_ratio;
         // `unwrap_or_else` runs the closure only if needed, unlike `unwrap_or`, which takes a
         // value computed beforehand.
         let cruise_mps = self
             .cruise_mps
+            .map(|c| c * ratio)
             .unwrap_or_else(|| (nav.ground - nav.wind).speed_mps());
         let path = route.path_ahead(nav.position, nav.ground, nav.wind);
         // The closure borrows `self.plan`; `move` is not needed, as it is used right here.
@@ -193,7 +206,7 @@ impl Fms {
             self.plan
                 .get(leg)
                 .and_then(|wp| wp.speed_mps)
-                .unwrap_or(cruise_mps)
+                .map_or(cruise_mps, |s| s * ratio)
         };
         Some(predict::predict(&path, airspeed_on_leg, nav.wind))
     }
@@ -338,6 +351,11 @@ mod tests {
         fms.set_cruise_airspeed(Some(22.0));
         let time = fms.predict(start).unwrap().time_s;
         assert!((time - 1113.2 / 22.0).abs() < 0.1, "{time} s");
+        // Measured: the plane is faster through the air than ArduPlane's airspeed says.
+        fms.set_airspeed_ratio(1.05);
+        let time = fms.predict(start).unwrap().time_s;
+        assert!((time - 1113.2 / (22.0 * 1.05)).abs() < 0.1, "{time} s");
+        fms.set_airspeed_ratio(1.0);
         // A mission speed wins.
         let mut plan = north_plan();
         plan[0].speed_mps = Some(18.0);

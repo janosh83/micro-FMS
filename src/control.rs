@@ -12,6 +12,7 @@ use crate::link::Result;
 use crate::lnav::{self, Point, Velocity};
 use crate::mission::Plan;
 use crate::params;
+use crate::predict::AirspeedRatio;
 use crate::vnav;
 use crate::web::{self, Snapshot};
 use mavlink::dialects::ardupilotmega::{GpsFixType, MavCmd, MavMessage, MavResult};
@@ -70,6 +71,8 @@ pub struct Control<'a, C: MavConnection<MavMessage>> {
     wind: Velocity,
     /// The last position, and when it arrived.
     nav: Option<(Nav, Instant)>,
+    /// True per equivalent airspeed, measured from `VFR_HUD`; handed to the FMS.
+    airspeed_ratio: AirspeedRatio,
     phase_name: &'static str,
     /// Set while the position is too old, so the loss and the return are reported once each.
     position_lost: bool,
@@ -107,12 +110,19 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             gps_fix: false,
             wind: Velocity::CALM,
             nav: None,
+            airspeed_ratio: AirspeedRatio::default(),
             position_lost: false,
             waiting_for_position: false,
             log: VecDeque::with_capacity(LOG_LENGTH),
             next_seq: 0,
             last_params: None,
         }
+    }
+
+    /// The measured ratio of true to equivalent airspeed, for tests.
+    #[cfg(test)]
+    pub fn airspeed_ratio(&self) -> f64 {
+        self.airspeed_ratio.ratio()
     }
 
     /// A notable event: printed, and kept for the web CDU's log. `impl Into<String>` takes a
@@ -244,6 +254,23 @@ impl<'a, C: MavConnection<MavMessage>> Control<'a, C> {
             {
                 if ack.result != MavResult::MAV_RESULT_ACCEPTED {
                     self.note(format!("{:?} refused: {:?}", ack.command, ack.result));
+                }
+            }
+            // ArduPlane's (equivalent) airspeed, against the true one at the last position.
+            // Only in flight: on the ground both are noise.
+            MavMessage::VFR_HUD(hud) if header.component_id == 1 => {
+                let equivalent_mps = f64::from(hud.airspeed);
+                // `if let ... &&`: unpack, then test more, all in one `if` (Rust 2024).
+                if let Some((nav, at)) = self.nav
+                    && now.saturating_duration_since(at) < POSITION_TIMEOUT
+                    && equivalent_mps >= MIN_FLYING_AIRSPEED_MPS
+                {
+                    // ArduPlane's airspeed is along the flight path: in a climb or descent
+                    // the horizontal part alone is less (takeoff in SITL: 0.93 without this).
+                    let horizontal_mps = (nav.ground - self.wind).speed_mps();
+                    let true_mps = horizontal_mps.hypot(f64::from(hud.climb));
+                    self.airspeed_ratio.add(true_mps, equivalent_mps);
+                    self.fms.set_airspeed_ratio(self.airspeed_ratio.ratio());
                 }
             }
             MavMessage::WIND(w) => {

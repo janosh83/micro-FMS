@@ -44,7 +44,8 @@ use clock::Clock;
 use control::{Control, Event, Request};
 use link::{FMS_COMPONENT, Result, recv};
 use mavlink::dialects::ardupilotmega::{
-    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, MavCmd, MavMessage, WIND_DATA,
+    COMMAND_LONG_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, MavCmd, MavMessage,
+    VFR_HUD_DATA, WIND_DATA,
 };
 use mavlink::{MavConnection, MavHeader, MessageData};
 use std::path::Path;
@@ -268,6 +269,8 @@ fn fly(
     )?;
     // ArduPilot's own wind estimate; it only becomes meaningful once flying.
     request_interval(connection, &me, target_system, WIND_DATA::ID, 1_000_000)?;
+    // ArduPlane's airspeed, for the ratio of true to equivalent airspeed in the predictions.
+    request_interval(connection, &me, target_system, VFR_HUD_DATA::ID, 1_000_000)?;
 
     // A channel is a queue between threads, like Python's `queue.Queue`: `Sender` puts, `Receiver`
     // gets. `mpsc` = multiple producer, single consumer: senders can be cloned, receivers not.

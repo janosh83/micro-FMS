@@ -19,7 +19,7 @@ use crate::sim::{Model, Plane, Targets};
 use crate::web::Snapshot;
 use mavlink::dialects::ardupilotmega::{
     COMMAND_ACK_DATA, COMMAND_INT_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, GpsFixType,
-    HEARTBEAT_DATA, MavCmd, MavMessage, MavResult, WIND_DATA,
+    HEARTBEAT_DATA, MavCmd, MavMessage, MavResult, VFR_HUD_DATA, WIND_DATA,
 };
 use mavlink::error::{MessageReadError, MessageWriteError};
 use mavlink::{MAVLinkMessageRaw, MavConnection, MavHeader, MavlinkVersion};
@@ -107,6 +107,9 @@ pub struct Rig {
     pub mission: Vec<Waypoint>,
     /// Ask `Control` for these; answered with `mission` and these settings.
     pub params: params::Params,
+    /// True per equivalent airspeed in the rig's air: `VFR_HUD` reports the plane's airspeed
+    /// divided by it.
+    pub airspeed_ratio: f64,
     requests: Receiver<Request>,
     web: watch::Receiver<Snapshot>,
     start: Instant,
@@ -144,6 +147,7 @@ pub fn rig(link: &FakeLink, plane: Plane, mission: Vec<Waypoint>) -> (Control<'_
         positions: true,
         mission,
         params: safe_params(),
+        airspeed_ratio: 1.0,
         requests,
         web,
         start: Instant::now(),
@@ -251,6 +255,11 @@ impl Rig {
             ..Default::default()
         });
         self.event(control, wind);
+        let hud = MavMessage::VFR_HUD(VFR_HUD_DATA {
+            airspeed: (self.plane.airspeed_mps / self.airspeed_ratio) as f32,
+            ..Default::default()
+        });
+        self.event(control, hud);
     }
 
     fn position(&self) -> MavMessage {
@@ -466,6 +475,31 @@ mod tests {
         rig.set_guided(true);
         rig.run(&mut control, &link, 3.0);
         assert_eq!(warnings(&rig), 2, "{:?}", rig.notes());
+    }
+
+    #[test]
+    fn the_airspeed_ratio_is_measured_in_flight() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        rig.airspeed_ratio = 1.03;
+        rig.run(&mut control, &link, 5.0);
+        // The wind is known exactly here, so every sample is the rig's ratio.
+        assert!(
+            (control.airspeed_ratio() - 1.03).abs() < 1e-3,
+            "{}",
+            control.airspeed_ratio()
+        );
+    }
+
+    #[test]
+    fn the_airspeed_ratio_waits_for_flight() {
+        let link = FakeLink::default();
+        let mut parked = plane();
+        parked.airspeed_mps = 0.0;
+        let (mut control, mut rig) = rig(&link, parked, straight());
+        rig.airspeed_ratio = 1.03;
+        rig.run(&mut control, &link, 5.0);
+        assert_eq!(control.airspeed_ratio(), 1.0);
     }
 
     #[test]
