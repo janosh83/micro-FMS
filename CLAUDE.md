@@ -103,6 +103,18 @@ plane: keep its expected values in step when SITL or simulator results change.
 ## Roadmap
 
 Steps 1-7 are done (LNAV with turns and wind, phases, VNAV, settings file, threads, web CDU).
+In progress (branch `predictions`): step 8, predictions, advisory only (never change a command):
+
+1. Path ahead along the real turns and teardrops (`Route::path_ahead`); VNAV's distances use it. Done.
+2. Time to go per waypoint: groundspeed per piece from leg airspeed (or `AIRSPEED_CRUISE`) and
+   wind; checked against flights in `sim.rs`.
+3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed).
+4. Vertical: climb rate (`TECS_CLIMB_MAX`), predicted altitude per waypoint, T/C and T/D markers,
+   warning when an altitude is not reached.
+5. Battery (electric plane): `BATTERY_STATUS`, mAh per waypoint and at the end, hold endurance,
+   reserve check including the return home. Cruise current unknown yet: measure in flight.
+6. Predicted vs actual waypoint times in the event log, for calibration.
+
 Candidates next:
 
 - Fully deterministic replay at any speed would need the threads to run in lockstep on log time.

@@ -72,6 +72,11 @@ impl Arc {
         )
     }
 
+    /// Length along the circle.
+    pub fn length_m(&self) -> f64 {
+        self.radius_m * self.sweep_deg.abs().to_radians()
+    }
+
     /// Like `Leg::guide`, but along the circle. `remaining_m` is the arc length left, 0 or less when done.
     ///
     /// `lead_deg` is added to the circle's tangent in the direction of the turn. The autopilot

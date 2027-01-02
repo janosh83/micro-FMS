@@ -90,6 +90,67 @@ pub enum Segment {
     Line(Leg),
 }
 
+impl Segment {
+    pub fn length_m(&self) -> f64 {
+        match self {
+            Segment::Arc(arc) => arc.length_m(),
+            Segment::Line(leg) => leg.length_m(),
+        }
+    }
+
+    pub fn end(&self) -> Point {
+        match self {
+            Segment::Arc(arc) => arc.end(),
+            Segment::Line(leg) => leg.to,
+        }
+    }
+}
+
+/// A piece of the path ahead, in the order it will be flown.
+// Read by the predictions, still to come: `expect` warns once that happens, so it gets removed.
+#[expect(dead_code, reason = "the predictions will read it")]
+#[derive(Debug, Clone, Copy)]
+pub struct Piece {
+    /// The segment this piece is part of. A line is the whole route leg (or teardrop outbound
+    /// line), an arc the whole arc; `length_m` says how much of it is ahead.
+    pub segment: Segment,
+    /// Meters of it still to fly: all of it, except for the piece the aircraft is on.
+    pub length_m: f64,
+    /// The route's active leg (`Route::active_leg`) while it is flown. The turn onto a leg
+    /// belongs to that leg, as the route moves on when the turn starts.
+    pub leg: usize,
+}
+
+/// A waypoint not yet reached, with distances along the path ahead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaypointAhead {
+    /// Index in `Route::points`.
+    pub index: usize,
+    /// Where the route moves on past it: where the turn after it starts, or for the last
+    /// waypoint, the waypoint itself. Its altitude is due here (a fly-by is never overflown).
+    pub sequence_m: f64,
+    /// Where the aircraft is abeam it: halfway round the first arc of the turn after it (for a
+    /// teardrop, the small turn away at the waypoint). The last waypoint itself.
+    pub abeam_m: f64,
+}
+
+/// The rest of the route as it would be flown from here.
+#[derive(Debug, Clone, Default)]
+pub struct PathAhead {
+    pub pieces: Vec<Piece>,
+    /// Each waypoint the route has not yet moved on past, in order. The one a turn under way is
+    /// rounding is no longer among them: the route moved on when the turn started.
+    pub waypoints: Vec<WaypointAhead>,
+}
+
+impl PathAhead {
+    /// Meters to the end of the route.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the predictions will use it"))]
+    pub fn total_m(&self) -> f64 {
+        self.pieces.iter().map(|p| p.length_m).sum()
+    }
+}
+
 pub struct Route {
     waypoints: Vec<Point>,
     /// Index of the waypoint the active leg starts from; the leg ends at `active + 1`.
@@ -192,6 +253,78 @@ impl Route {
             ahead.push((i + 1, (to_waypoint - turn_start).max(0.0)));
         }
         ahead
+    }
+
+    /// The path still to fly, as the route would fly it from `aircraft`: what is left of a turn
+    /// under way, then each leg up to where the turn after it starts, and that turn (arcs, and a
+    /// teardrop's line). Turns not yet started are planned as `update` would plan them now, for
+    /// this groundspeed and wind. Empty once the route is finished.
+    pub fn path_ahead(&self, aircraft: Point, ground: Velocity, wind: Velocity) -> PathAhead {
+        let mut path = PathAhead::default();
+        let mut distance_m = 0.0;
+        // Where the path along the active leg begins: the aircraft, or the end of its turn.
+        let mut from = aircraft;
+
+        // `enumerate` gives (index, item) pairs, like Python's `enumerate`.
+        for (k, &segment) in self.turn.iter().enumerate() {
+            let length_m = if k == 0 {
+                // Only the first is under way; its guidance says how much of it is left.
+                self.guide_segment(segment, aircraft, ground.speed_mps())
+                    .remaining_m
+                    .max(0.0)
+            } else {
+                segment.length_m()
+            };
+            path.pieces.push(Piece {
+                segment,
+                length_m,
+                leg: self.active,
+            });
+            distance_m += length_m;
+            from = segment.end();
+        }
+
+        for i in self.active..self.leg_count() {
+            // `let ... else`: unpack the `Some`, or leave the loop. `leg` cannot be `None`
+            // below `leg_count`, but this says so without a panic.
+            let Some(leg) = self.leg(i) else { break };
+            let to_waypoint_m = leg.guide(from, 1.0).remaining_m.max(0.0);
+            let turn = self.turn_after(i, ground, wind);
+            let turn_start_m = turn.as_ref().map_or(0.0, |(_, d)| *d);
+            // A short leg may have its turns overlap: then nothing is left of it in between.
+            let line_m = (to_waypoint_m - turn_start_m).max(0.0);
+            path.pieces.push(Piece {
+                segment: Segment::Line(leg),
+                length_m: line_m,
+                leg: i,
+            });
+            distance_m += line_m;
+
+            let sequence_m = distance_m;
+            let mut abeam_m = distance_m;
+            if let Some((segments, _)) = turn {
+                abeam_m += segments[0].length_m() / 2.0;
+                for segment in &segments {
+                    path.pieces.push(Piece {
+                        segment: *segment,
+                        length_m: segment.length_m(),
+                        leg: i + 1,
+                    });
+                    distance_m += segment.length_m();
+                }
+                // The next leg starts from where this turn rolls out (for a teardrop, behind
+                // the waypoint, so that leg is longer than the distance between the waypoints).
+                if let Some(last) = segments.last() {
+                    from = last.end();
+                }
+            }
+            path.waypoints.push(WaypointAhead {
+                index: i + 1,
+                sequence_m,
+                abeam_m,
+            });
+        }
+        path
     }
 
     /// The turn from leg `i` onto leg `i + 1`, and how far before their shared waypoint it
@@ -479,6 +612,119 @@ mod tests {
         // The last waypoint itself: 100 m plus the eastbound leg, 0.01° of longitude at 49° N.
         assert_eq!(ahead[1].0, 2);
         assert!((ahead[1].1 - 100.0 - 730.3).abs() < 0.5);
+    }
+
+    /// 15 m/s at 35° bank, the radius of every turn in these tests.
+    fn radius() -> f64 {
+        lnav::turn_radius_m(15.0, 35.0)
+    }
+
+    /// The eastbound leg of `north_then_east`: 0.01° of longitude at 49.01° N.
+    const EAST_LEG_M: f64 = 730.3;
+
+    #[test]
+    fn path_ahead_rounds_the_corner() {
+        let r = north_then_east();
+        let path = r.path_ahead(before_corner(100.0), NORTH_15, Velocity::CALM);
+        let radius = radius();
+        // Line, quarter circle, line: the arc cuts the corner by 2R - πR/2.
+        let lengths: Vec<f64> = path.pieces.iter().map(|p| p.length_m).collect();
+        assert_eq!(lengths.len(), 3);
+        assert!((lengths[0] - (100.0 - radius)).abs() < 0.1);
+        assert!((lengths[1] - radius * std::f64::consts::FRAC_PI_2).abs() < 0.1);
+        assert!((lengths[2] - (EAST_LEG_M - radius)).abs() < 0.5);
+        // The turn belongs to the leg it turns onto.
+        let legs: Vec<usize> = path.pieces.iter().map(|p| p.leg).collect();
+        assert_eq!(legs, [0, 1, 1]);
+
+        let corner = path.waypoints[0];
+        assert_eq!(corner.index, 1);
+        assert!((corner.sequence_m - lengths[0]).abs() < 1e-9);
+        assert!((corner.abeam_m - (lengths[0] + lengths[1] / 2.0)).abs() < 1e-9);
+        let last = path.waypoints[1];
+        assert_eq!(last.index, 2);
+        assert!((last.sequence_m - path.total_m()).abs() < 1e-9);
+        assert_eq!(last.sequence_m, last.abeam_m);
+    }
+
+    #[test]
+    fn path_ahead_includes_a_teardrop() {
+        // North 1113 m, then straight back: a 180° reversal, flown as a teardrop.
+        let wps = vec![
+            Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+            Point {
+                lat: 49.01,
+                lon: 16.0,
+            },
+            Point {
+                lat: 49.0,
+                lon: 16.0,
+            },
+        ];
+        let r = Route::new(wps, TUNING).unwrap();
+        let path = r.path_ahead(before_corner(300.0), NORTH_15, Velocity::CALM);
+        let radius = radius();
+        let leg_m = 0.01 * 111_320.0;
+        // Out 60° at the waypoint, 1.73 R out, 240° back, then the whole leg home plus the
+        // 1.73 R behind the waypoint where the turn back ends.
+        let out = radius * 60f64.to_radians();
+        let outbound = radius * 3f64.sqrt();
+        let back = radius * 240f64.to_radians();
+        let anticipation = radius * 30f64.to_radians().tan();
+        let expected = [
+            300.0 - anticipation,
+            out,
+            outbound,
+            back,
+            leg_m + outbound,
+        ];
+        assert_eq!(path.pieces.len(), expected.len());
+        for (piece, want) in path.pieces.iter().zip(expected) {
+            assert!(
+                (piece.length_m - want).abs() < 0.5,
+                "{} m, expected {want} m",
+                piece.length_m
+            );
+        }
+        // Abeam the waypoint halfway through the small turn away.
+        assert!((path.waypoints[0].abeam_m - (300.0 - anticipation + out / 2.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn path_ahead_starts_with_the_rest_of_a_turn_under_way() {
+        let mut r = north_then_east();
+        r.update(before_corner(30.0), NORTH_15, Velocity::CALM);
+        assert!(r.is_turning());
+        // Halfway round the arc: 45° from its start, seen from its centre.
+        let Segment::Arc(arc) = r.turn()[0] else {
+            panic!("a fly-by is one arc")
+        };
+        let halfway = lnav::destination(arc.center, arc.start_bearing_deg + 45.0, arc.radius_m);
+        let path = r.path_ahead(halfway, NORTH_15, Velocity::CALM);
+
+        assert_eq!(path.pieces.len(), 2);
+        assert!((path.pieces[0].length_m - arc.length_m() / 2.0).abs() < 0.1);
+        assert!((path.pieces[1].length_m - (EAST_LEG_M - radius())).abs() < 0.5);
+        // The corner being turned is behind: the route moved on when the turn started.
+        assert_eq!(path.waypoints.len(), 1);
+        assert_eq!(path.waypoints[0].index, 2);
+    }
+
+    #[test]
+    fn path_ahead_is_empty_when_finished() {
+        let mut r = north_then_east();
+        r.update(before_corner(10.0), NORTH_15, Velocity::CALM);
+        let past_end = Point {
+            lat: 49.01,
+            lon: 16.011,
+        };
+        r.update(past_end, NORTH_15, Velocity::CALM);
+        let path = r.path_ahead(past_end, NORTH_15, Velocity::CALM);
+        assert!(path.pieces.is_empty() && path.waypoints.is_empty());
+        assert_eq!(path.total_m(), 0.0);
     }
 
     #[test]
