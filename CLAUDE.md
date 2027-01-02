@@ -112,7 +112,7 @@ In progress (branch `predictions`): step 8, predictions, advisory only (never ch
 2. Time to go per waypoint (`predict.rs`, `Fms::predict`): within 3% of `sim.rs` flights; legs
    without a mission speed at `AIRSPEED_CRUISE` (read at startup), made true airspeeds by the
    ratio measured from `VFR_HUD` (`predict::AirspeedRatio`). Flown in SITL. Done.
-3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed).
+3. Flight plan table on the CDU (distance, ETE, ETA, altitude, speed). Done; check it on a phone.
 4. Vertical: climb rate (`TECS_CLIMB_MAX`), predicted altitude per waypoint, T/C and T/D markers,
    warning when an altitude is not reached.
 5. Battery (electric plane): `BATTERY_STATUS`, mAh per waypoint and at the end, hold endurance,

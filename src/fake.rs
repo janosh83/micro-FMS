@@ -503,6 +503,31 @@ mod tests {
     }
 
     #[test]
+    fn the_cdu_gets_the_predictions_while_enroute() {
+        let link = FakeLink::default();
+        let (mut control, mut rig) = rig(&link, plane(), straight());
+        control.request_params_check();
+        rig.run(&mut control, &link, 2.0);
+        assert!(
+            rig.snapshot().prediction.is_none(),
+            "nothing to predict in standby"
+        );
+        rig.set_guided(true);
+        rig.run(&mut control, &link, 10.0);
+        let p = rig.snapshot().prediction.expect("no prediction enroute");
+        let numbers: Vec<usize> = p.waypoints.iter().map(|w| w.wp).collect();
+        assert_eq!(numbers, [1, 2]);
+        // 3 km north at the cruise airspeed (22 m/s, ratio 1). The plane flies from the start,
+        // in GUIDED or not: `rig.t_s` seconds of it are done.
+        let to_go_s = 3000.0 / 22.0 - rig.t_s;
+        assert!(
+            (p.time_s - to_go_s).abs() < 1.0,
+            "{} s, expected {to_go_s} s",
+            p.time_s
+        );
+    }
+
+    #[test]
     fn a_stale_position_stops_the_commands() {
         let link = FakeLink::default();
         let (mut control, mut rig) = rig(&link, plane(), straight());

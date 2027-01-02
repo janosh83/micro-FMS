@@ -11,6 +11,7 @@
 
 use crate::fms::{Fms, Nav, Phase};
 use crate::lnav::{self, Arc, Guidance, Orbit, Point, Velocity};
+use crate::predict::Prediction;
 use crate::route::Segment;
 use crate::vnav;
 use axum::Router;
@@ -44,6 +45,8 @@ pub struct Snapshot {
     pub plan: Vec<Fix>,
     pub route: Option<RouteView>,
     pub hold: Option<Circle>,
+    /// Distance and time to go, while enroute with a position.
+    pub prediction: Option<PredictionView>,
     /// The latest notable events, oldest first.
     pub log: Vec<LogEntry>,
 }
@@ -102,6 +105,24 @@ pub struct Lateral {
 pub struct Vertical {
     pub mode: String,
     pub target_alt_m: f64,
+}
+
+/// Distance and time to each waypoint ahead and to the end of the route.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PredictionView {
+    /// The waypoints not yet passed, in order.
+    pub waypoints: Vec<WaypointEta>,
+    pub distance_m: f64,
+    pub time_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WaypointEta {
+    /// The waypoint's number in the plan, from 1, as the page shows it.
+    pub wp: usize,
+    /// To where the aircraft is abeam it, along the path.
+    pub distance_m: f64,
+    pub time_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +213,26 @@ impl From<Orbit> for Circle {
     }
 }
 
+impl From<Prediction> for PredictionView {
+    fn from(p: Prediction) -> Self {
+        PredictionView {
+            waypoints: p
+                .waypoints
+                .iter()
+                .map(|w| WaypointEta {
+                    // The route's point k is the plan's waypoint k, counted from 1: the route
+                    // starts with the start of the direct leg.
+                    wp: w.index,
+                    distance_m: w.distance_m,
+                    time_s: w.time_s,
+                })
+                .collect(),
+            distance_m: p.distance_m,
+            time_s: p.time_s,
+        }
+    }
+}
+
 impl From<Guidance> for Lateral {
     fn from(g: Guidance) -> Self {
         Lateral {
@@ -250,12 +291,16 @@ impl Snapshot {
             ),
             Phase::Hold { orbit, .. } => (None, Some((*orbit).into())),
         };
+        // `and_then` chains two steps that may each give `None`: no position, or nothing to
+        // predict (not enroute).
+        let prediction = nav.and_then(|n| fms.predict(n)).map(PredictionView::from);
         Snapshot {
             connected: true,
             phase: phase_label,
             plan,
             route,
             hold,
+            prediction,
             ..Snapshot::default()
         }
     }
@@ -362,9 +407,20 @@ mod tests {
             alt_m: 50.0,
         };
         fms.engage(Some(nav));
-        let route = Snapshot::of_fms(&fms, "ENROUTE".to_string(), Some(nav))
-            .route
-            .unwrap();
+        let snapshot = Snapshot::of_fms(&fms, "ENROUTE".to_string(), Some(nav));
+        // Both waypoints ahead, numbered as in the plan; the last one ends the route.
+        let p = snapshot.prediction.unwrap();
+        let numbers: Vec<usize> = p.waypoints.iter().map(|w| w.wp).collect();
+        assert_eq!(numbers, [1, 2]);
+        assert_eq!(p.waypoints[1].time_s, p.time_s);
+        // 2226 m north at 20 m/s (no cruise airspeed known: the current one).
+        assert!((p.time_s - 2226.4 / 20.0).abs() < 0.5, "{} s", p.time_s);
+        assert!(
+            Snapshot::of_fms(&fms, "ENROUTE".to_string(), None)
+                .prediction
+                .is_none()
+        );
+        let route = snapshot.route.unwrap();
         // The start of the direct leg, then both waypoints.
         assert_eq!(route.points.len(), 3);
         assert_eq!(route.active_leg, 0);

@@ -61,6 +61,10 @@ Triangle uploaded with takeoff and RTL items, flown with a LOITER interruption a
 Events every 0.5 s. During a 4 s SITL pause they kept coming with the position age growing. The log
 held the flight's events (entry turns, plan change, position lost and back).
 
+Flight plan table, 2027-01-02: `fms-0035.tlog` replayed at 10x, `/api/state` on leg 4 of 6: WP4-6
+ahead at 806 m / 35 s, 1.7 km / 77 s, 2.9 km / 128 s; the page's table code, run in Node on that
+snapshot, dimmed WP1-3, marked WP4 next and ended with END 2.9 km 2:08. Not yet seen in a browser.
+
 ## Flight log and replay
 
 2026-12-31: a 45 s run logged 1,736 messages (both directions, about 6 MB an hour), read back by

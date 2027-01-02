@@ -87,6 +87,13 @@ aircraft and its trail, the commanded course, phases and modes, wind, position a
 internet needed at the field) and updates twice a second by server-sent events. `GET /api/state`
 gives the same data as JSON.
 
+The flight plan table lists every waypoint with its altitude and speed (`—`: none set, cruise).
+While enroute it adds the predictions for the waypoints ahead: distance along the path (to abeam
+the waypoint, halfway round its turn), time to go (ETE) and clock time of arrival (ETA, by the
+phone's or computer's clock), and a total to the end of the route. Passed waypoints are dimmed,
+the next one is magenta. The times are rough for the first half minute or so after takeoff, while
+ArduPilot's wind estimate settles (see "Predictions").
+
 It listens on every network by default. It accepts no input.
 
 ### Flight log
